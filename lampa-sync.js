@@ -1,24 +1,29 @@
 
 /**
- * Lampa Sync 1.1.3
+ * Lampa Sync 1.1.4
  * External Player Timeline Synchronization
  * Just+ Player / Android Lampa Timeline
  * Automatic Movie ID Detection
- * Timeline Diagnostics Edition
+ * Cross-device Pairing
  * Cloudflare Workers + D1
  */
 (function () {
     'use strict';
 
-    if (window.lampa_sync_plugin_113) return;
-    window.lampa_sync_plugin_113 = true;
+    if (window.lampa_sync_plugin_114) return;
+    window.lampa_sync_plugin_114 = true;
 
     var API = 'https://lampa-sync-api.unclezhenya24.workers.dev';
 
     var COMPONENT = 'lampa_sync';
+
     var TOKEN_KEY = 'lampa_sync_token';
     var ENABLE_KEY = 'lampa_sync_enabled';
     var DIAGNOSTIC_KEY = 'lampa_sync_copy_diagnostic';
+
+    var PAIR_CODE_KEY = 'lampa_sync_pair_code';
+    var PAIR_CREATE_KEY = 'lampa_sync_create_pair';
+    var PAIR_JOIN_KEY = 'lampa_sync_join_pair';
 
     var remoteHashes = {};
     var lastSaved = {};
@@ -33,7 +38,7 @@
         if (window.Lampa && Lampa.Noty) {
             Lampa.Noty.show(message, {
                 style: style || 'default',
-                time: 5000
+                time: 7000
             });
         }
     }
@@ -127,7 +132,6 @@
     // --------------------------------------------------
 
     function makeMovieId(road) {
-        // Якщо Timeline вже передав ID картки
         if (road && road.card) {
             var id = String(road.card);
 
@@ -142,15 +146,12 @@
             return id;
         }
 
-        // Якщо road.card відсутній,
-        // отримуємо картку з активного об'єкта Lampa
         var card = getCurrentCard();
 
         if (!card || !card.id) {
             return '';
         }
 
-        // Використовуємо штатну функцію Lampa Timeline
         try {
             if (
                 Lampa.Timeline &&
@@ -193,7 +194,6 @@
             );
         }
 
-        // Резервний спосіб визначення ID
         var type = card.original_name ? 'tv' : 'movie';
 
         var fallbackId = type + '_' + String(card.id);
@@ -266,7 +266,7 @@
         var active = getCurrentCard();
 
         diagnosticText =
-            'LAMPA SYNC 1.1.3 DIAGNOSTICS\n' +
+            'LAMPA SYNC 1.1.4 DIAGNOSTICS\n' +
             '============================\n\n' +
             'ROAD DATA:\n' +
             safeStringify(road) +
@@ -368,6 +368,129 @@
     }
 
     // --------------------------------------------------
+    // DEVICE PAIRING
+    // --------------------------------------------------
+
+    function createPairingCode() {
+        if (!getToken()) {
+            notify(
+                'Спочатку підключи перший пристрій через токен'
+            );
+            return;
+        }
+
+        request('/api/pairing-code', 'POST', {})
+            .then(function (data) {
+                var code = String(
+                    data.pairing_code || ''
+                );
+
+                if (!/^\d{8}$/.test(code)) {
+                    throw new Error(
+                        'Сервер не повернув правильний код'
+                    );
+                }
+
+                notify(
+                    'КОД СПОЛУЧЕННЯ: ' + code +
+                    '. Дійсний 10 хвилин.',
+                    'success'
+                );
+
+                if (
+                    navigator.clipboard &&
+                    navigator.clipboard.writeText
+                ) {
+                    navigator.clipboard.writeText(code)
+                        .then(function () {
+                            notify(
+                                'Код скопійовано. Введи його на другому пристрої.',
+                                'success'
+                            );
+                        })
+                        .catch(function () {
+                            console.log(
+                                '[Lampa Sync] Pairing code:',
+                                code
+                            );
+                        });
+                }
+
+                console.log(
+                    '[Lampa Sync] Pairing code created'
+                );
+            })
+            .catch(function (error) {
+                notify(
+                    'Помилка створення коду: ' +
+                    error.message,
+                    'error'
+                );
+            });
+    }
+
+    function pairDevice() {
+        var code = String(
+            Lampa.Storage.get(PAIR_CODE_KEY, '') || ''
+        ).trim();
+
+        if (!/^\d{8}$/.test(code)) {
+            notify('Введи правильний 8-значний код');
+            return;
+        }
+
+        fetch(API + '/api/pair', {
+            method: 'POST',
+            headers: {
+                'Content-Type': 'application/json'
+            },
+            cache: 'no-store',
+            body: JSON.stringify({
+                code: code,
+                device_name: 'Другий пристрій Lampa'
+            })
+        })
+        .then(function (res) {
+            return res.json().then(function (data) {
+                if (!res.ok || data.success === false) {
+                    throw new Error(
+                        data.error || 'Помилка сполучення'
+                    );
+                }
+
+                return data;
+            });
+        })
+        .then(function (data) {
+            if (!data.token) {
+                throw new Error(
+                    'Сервер не повернув токен пристрою'
+                );
+            }
+
+            // Зберігаємо персональний токен другого пристрою
+            Lampa.Storage.set(TOKEN_KEY, data.token);
+
+            // Очищаємо використаний код
+            Lampa.Storage.set(PAIR_CODE_KEY, '');
+
+            notify(
+                'Другий пристрій успішно підключено!',
+                'success'
+            );
+
+            verifyToken();
+        })
+        .catch(function (error) {
+            notify(
+                'Помилка сполучення: ' +
+                error.message,
+                'error'
+            );
+        });
+    }
+
+    // --------------------------------------------------
     // SETTINGS REGISTRATION
     // --------------------------------------------------
 
@@ -393,6 +516,7 @@
             }
         });
 
+        // Токен пристрою
         Lampa.SettingsApi.addParam({
             component: COMPONENT,
             param: {
@@ -411,6 +535,57 @@
             }
         });
 
+        // Створення коду на першому пристрої
+        Lampa.SettingsApi.addParam({
+            component: COMPONENT,
+            param: {
+                name: PAIR_CREATE_KEY,
+                type: 'trigger',
+                default: false
+            },
+            field: {
+                name: 'Створити код сполучення',
+                description: 'Створює одноразовий код на 10 хвилин'
+            },
+            onChange: function () {
+                setTimeout(createPairingCode, 200);
+            }
+        });
+
+        // Введення коду на другому пристрої
+        Lampa.SettingsApi.addParam({
+            component: COMPONENT,
+            param: {
+                name: PAIR_CODE_KEY,
+                type: 'input',
+                values: '',
+                placeholder: 'Введи 8-значний код',
+                default: ''
+            },
+            field: {
+                name: 'Код сполучення',
+                description: 'Введи код, створений на першому пристрої'
+            }
+        });
+
+        // Підключення другого пристрою
+        Lampa.SettingsApi.addParam({
+            component: COMPONENT,
+            param: {
+                name: PAIR_JOIN_KEY,
+                type: 'trigger',
+                default: false
+            },
+            field: {
+                name: 'Підключити цей пристрій',
+                description: 'Підключає пристрій до наявного облікового запису'
+            },
+            onChange: function () {
+                setTimeout(pairDevice, 200);
+            }
+        });
+
+        // Діагностика
         Lampa.SettingsApi.addParam({
             component: COMPONENT,
             param: {
@@ -437,12 +612,10 @@
 
         var data = event && event.data;
 
-        // Підтримка глобальної події state:changed
         if (data && data.target === 'timeline') {
             data = data.data;
         }
 
-        // Підтримка вкладеної структури події
         if (data && data.data && !data.road) {
             data = data.data;
         }
@@ -454,12 +627,10 @@
         var road = data.road;
         var hash = String(data.hash || '');
 
-        // Не зберігаємо події, створені віддаленим відновленням
         if (hash && remoteHashes[hash]) {
             return;
         }
 
-        // Отримуємо ID навіть без road.card
         var movieId = makeMovieId(road);
 
         if (!movieId) {
@@ -681,13 +852,11 @@
 
         registerSettings();
 
-        // Основна подія Timeline
         Lampa.Timeline.listener.follow(
             'update',
             saveTimeline
         );
 
-        // Додаткова глобальна подія Timeline
         if (
             Lampa.Listener &&
             Lampa.Listener.follow
@@ -707,7 +876,7 @@
         }
 
         console.log(
-            '[Lampa Sync] Plugin 1.1.3 initialized'
+            '[Lampa Sync] Plugin 1.1.4 initialized'
         );
 
         if (getToken()) {

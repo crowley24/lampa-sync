@@ -1,6 +1,6 @@
 
 /**
- * Lampa Sync 1.1.4
+ * Lampa Sync 1.1.5
  * External Player Timeline Synchronization
  * Just+ Player / Android Lampa Timeline
  * Automatic Movie ID Detection
@@ -10,8 +10,8 @@
 (function () {
     'use strict';
 
-    if (window.lampa_sync_plugin_114) return;
-    window.lampa_sync_plugin_114 = true;
+    if (window.lampa_sync_plugin_115) return;
+    window.lampa_sync_plugin_115 = true;
 
     var API = 'https://lampa-sync-api.unclezhenya24.workers.dev';
 
@@ -266,7 +266,7 @@
         var active = getCurrentCard();
 
         diagnosticText =
-            'LAMPA SYNC 1.1.4 DIAGNOSTICS\n' +
+            'LAMPA SYNC 1.1.5 DIAGNOSTICS\n' +
             '============================\n\n' +
             'ROAD DATA:\n' +
             safeStringify(road) +
@@ -372,9 +372,12 @@
     // --------------------------------------------------
 
     function createPairingCode() {
+        notify('Створюю код сполучення...');
+
         if (!getToken()) {
             notify(
-                'Спочатку підключи перший пристрій через токен'
+                'Спочатку підключи перший пристрій через токен',
+                'error'
             );
             return;
         }
@@ -426,6 +429,11 @@
                     error.message,
                     'error'
                 );
+
+                console.error(
+                    '[Lampa Sync] Pairing error:',
+                    error
+                );
             });
     }
 
@@ -438,6 +446,8 @@
             notify('Введи правильний 8-значний код');
             return;
         }
+
+        notify('Підключаю другий пристрій...');
 
         fetch(API + '/api/pair', {
             method: 'POST',
@@ -468,10 +478,7 @@
                 );
             }
 
-            // Зберігаємо персональний токен другого пристрою
             Lampa.Storage.set(TOKEN_KEY, data.token);
-
-            // Очищаємо використаний код
             Lampa.Storage.set(PAIR_CODE_KEY, '');
 
             notify(
@@ -535,20 +542,25 @@
             }
         });
 
-        // Створення коду на першому пристрої
+        // СПРАВЖНЯ КНОПКА СТВОРЕННЯ КОДУ
         Lampa.SettingsApi.addParam({
             component: COMPONENT,
             param: {
                 name: PAIR_CREATE_KEY,
-                type: 'trigger',
-                default: false
+                type: 'static'
             },
             field: {
                 name: 'Створити код сполучення',
-                description: 'Створює одноразовий код на 10 хвилин'
+                description: 'Натисни, щоб отримати одноразовий код на 10 хвилин'
             },
-            onChange: function () {
-                setTimeout(createPairingCode, 200);
+            onRender: function (item) {
+                item.on('hover:enter', function () {
+                    console.log(
+                        '[Lampa Sync] Create pairing button pressed'
+                    );
+
+                    createPairingCode();
+                });
             }
         });
 
@@ -568,20 +580,21 @@
             }
         });
 
-        // Підключення другого пристрою
+        // СПРАВЖНЯ КНОПКА ПІДКЛЮЧЕННЯ
         Lampa.SettingsApi.addParam({
             component: COMPONENT,
             param: {
                 name: PAIR_JOIN_KEY,
-                type: 'trigger',
-                default: false
+                type: 'static'
             },
             field: {
                 name: 'Підключити цей пристрій',
-                description: 'Підключає пристрій до наявного облікового запису'
+                description: 'Натисни, щоб підключити пристрій до облікового запису'
             },
-            onChange: function () {
-                setTimeout(pairDevice, 200);
+            onRender: function (item) {
+                item.on('hover:enter', function () {
+                    pairDevice();
+                });
             }
         });
 
@@ -876,7 +889,7 @@
         }
 
         console.log(
-            '[Lampa Sync] Plugin 1.1.4 initialized'
+            '[Lampa Sync] Plugin 1.1.5 initialized'
         );
 
         if (getToken()) {

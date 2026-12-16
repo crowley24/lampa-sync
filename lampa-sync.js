@@ -1,13 +1,14 @@
 
 /**
- * Lampa Sync 1.2.1
+ * Lampa Sync 1.2.2
  * Shared Token Synchronization
  * Just+ Player / VIY / Android Lampa Timeline
  * Original Title Hash Restoration
  * Cross-device Watch History
  * Automatic Background History Refresh
  * Newer Progress Protection
- * Serialized Save Queue
+ * Priority Save Queue
+ * Abort History GET When Local Progress Changes
  * Automatic Save Retry
  * Network Retry and Diagnostics
  * Cloudflare Workers + D1
@@ -15,8 +16,8 @@
 (function () {
     'use strict';
 
-    if (window.lampa_sync_plugin_121) return;
-    window.lampa_sync_plugin_121 = true;
+    if (window.lampa_sync_plugin_122) return;
+    window.lampa_sync_plugin_122 = true;
 
     var API = 'https://lampa-sync-api.unclezhenya24.workers.dev';
 
@@ -29,23 +30,18 @@
     var DIAGNOSTIC_DATA_KEY = 'lampa_sync_diagnostic_data';
     var CHECK_KEY = 'lampa_sync_check_connection';
 
-    var VERSION = '1.2.1';
+    var VERSION = '1.2.2';
 
-    // Автоматичне оновлення історії.
     var SYNC_INTERVAL = 30000;
 
-    // Повторні спроби завантаження історії.
     var RETRY_MIN = 30000;
     var RETRY_MAX = 300000;
 
-    // Захист локального прогресу.
     var LOCAL_PROTECTION_TIME = 300000;
 
-    // Повторні спроби збереження.
     var SAVE_RETRY_MIN = 10000;
     var SAVE_RETRY_MAX = 180000;
 
-    // Час очікування HTTP.
     var GET_TIMEOUT = 20000;
     var POST_TIMEOUT = 30000;
 
@@ -56,7 +52,6 @@
     var localChanges = {};
     var pendingSaves = {};
 
-    // Черга збереження: один останній запис на фільм.
     var saveQueue = {};
     var saveRunning = false;
     var activeSaveId = '';
@@ -69,6 +64,9 @@
     var diagnosticText = '';
 
     var historyLoading = null;
+    var historyController = null;
+    var historyAbortForSave = false;
+
     var syncTimer = null;
     var retryCount = 0;
 
@@ -250,20 +248,14 @@
     // HTTP REQUEST
     // --------------------------------------------------
 
-    function fetchJson(url, options, timeout) {
+    function fetchJson(url, options, timeout, controller) {
         timeout = timeout || 20000;
 
         return new Promise(function (resolve, reject) {
             var finished = false;
-            var controller = null;
 
-            if (typeof AbortController !== 'undefined') {
-                try {
-                    controller = new AbortController();
-                    options.signal = controller.signal;
-                } catch (e) {
-                    controller = null;
-                }
+            if (controller && controller.signal) {
+                options.signal = controller.signal;
             }
 
             var timer = setTimeout(function () {
@@ -330,7 +322,7 @@
         });
     }
 
-    function request(path, method, body) {
+    function request(path, method, body, controller) {
         var token = getToken();
         method = method || 'GET';
 
@@ -357,7 +349,12 @@
             ? POST_TIMEOUT
             : GET_TIMEOUT;
 
-        return fetchJson(API + path, options, timeout)
+        return fetchJson(
+            API + path,
+            options,
+            timeout,
+            controller
+        )
             .then(function (result) {
                 writeDiagnostic('HTTP SUCCESS', {
                     path: path,
@@ -595,6 +592,40 @@
     }
 
     // --------------------------------------------------
+    // PRIORITY: INTERRUPT HISTORY GET FOR LOCAL SAVE
+    // --------------------------------------------------
+
+    function interruptHistoryForSave(movieId) {
+        if (!historyLoading || !historyController) {
+            return false;
+        }
+
+        if (historyAbortForSave) {
+            return true;
+        }
+
+        historyAbortForSave = true;
+
+        writeDiagnostic('HISTORY LOAD INTERRUPTED FOR SAVE', {
+            movie_id: movieId,
+            reason: 'new_local_progress',
+            action: 'abort_get'
+        });
+
+        try {
+            historyController.abort();
+            return true;
+        } catch (error) {
+            writeDiagnostic('HISTORY ABORT FAILURE', {
+                movie_id: movieId,
+                error: error.message
+            });
+
+            return false;
+        }
+    }
+
+    // --------------------------------------------------
     // SAVE QUEUE
     // --------------------------------------------------
 
@@ -625,10 +656,14 @@
             queue_size: Object.keys(saveQueue).length
         });
 
-        // Якщо є активна затримка повтору, не створюємо
-        // паралельний запит. Черга дочекається свого таймера.
+        // Новий локальний прогрес важливіший за GET історії.
+        if (historyLoading) {
+            interruptHistoryForSave(movieId);
+            return;
+        }
+
         if (!saveRetryTimer && !saveRunning) {
-            scheduleSaveDrain(300);
+            scheduleSaveDrain(100);
         }
     }
 
@@ -637,15 +672,18 @@
 
         if (!enabled() || !getToken()) return;
 
-        // Не запускаємо POST одночасно із завантаженням історії.
+        // GET має бути завершений або перерваний.
         if (historyLoading) {
-            writeDiagnostic('SAVE WAITING FOR HISTORY LOAD', {
-                queue_size: Object.keys(saveQueue).length
-            });
+            if (historyAbortForSave && historyController) {
+                try {
+                    historyController.abort();
+                } catch (e) {}
+            }
 
-            scheduleSaveDrain(1000);
             return;
         }
+
+        if (saveRetryTimer) return;
 
         var ids = Object.keys(saveQueue);
 
@@ -690,8 +728,6 @@
                     delete localChanges[movieId];
                 }
 
-                // Якщо під час запиту надійшов новіший таймкод,
-                // не видаляємо його з черги.
                 if (!saveQueue[movieId]) {
                     delete pendingSaves[movieId];
                 } else {
@@ -720,7 +756,7 @@
                 );
 
                 if (hasQueuedSaves()) {
-                    scheduleSaveDrain(200);
+                    scheduleSaveDrain(100);
                 }
             })
             .catch(function (error) {
@@ -730,8 +766,6 @@
 
                 item.attempts = (item.attempts || 0) + 1;
 
-                // Якщо новіший таймкод уже стоїть у черзі,
-                // старий не повертаємо поверх нього.
                 if (!saveQueue[movieId]) {
                     saveQueue[movieId] = item;
                 }
@@ -961,7 +995,6 @@
         var road = data.road;
         var hash = String(data.hash || '');
 
-        // Не відправляємо назад щойно відновлений прогрес.
         if (
             hash &&
             remoteHashes[hash] &&
@@ -995,10 +1028,8 @@
             Math.floor(percent)
         ].join('_');
 
-        // Не дублюємо успішно збережений таймкод.
         if (lastSaved[movieId] === signature) return;
 
-        // Не дублюємо такий самий активний запит.
         if (
             saveRunning &&
             activeSaveId === movieId &&
@@ -1007,7 +1038,6 @@
             return;
         }
 
-        // Не дублюємо такий самий запис у черзі.
         if (
             saveQueue[movieId] &&
             saveQueue[movieId].signature === signature
@@ -1085,8 +1115,6 @@
         var movieId = String(item.movie_id);
         var remoteUpdated = Number(item.updated_at || 0) * 1000;
 
-        // Не чіпаємо фільм, прогрес якого зберігається
-        // або очікує повторної відправки.
         if (
             pendingSaves[movieId] ||
             saveQueue[movieId] ||
@@ -1095,7 +1123,6 @@
             return false;
         }
 
-        // Захист від старого серверного прогресу.
         if (localChanges[movieId]) {
             var localChangeTime = localChanges[movieId];
 
@@ -1241,11 +1268,6 @@
             !Lampa.Utils.hash
         ) {
             writeDiagnostic('TIMELINE API UNAVAILABLE', {});
-
-            console.warn(
-                '[Lampa Sync] Timeline API unavailable'
-            );
-
             return Promise.resolve(false);
         }
 
@@ -1253,8 +1275,6 @@
             return historyLoading;
         }
 
-        // Не запускаємо GET одночасно з POST або
-        // поки є записи, що очікують повторної відправки.
         if (saveRunning || hasQueuedSaves()) {
             writeDiagnostic('HISTORY LOAD WAITING FOR SAVES', {
                 save_running: saveRunning,
@@ -1264,12 +1284,33 @@
             return Promise.resolve(false);
         }
 
+        var controller = null;
+
+        if (typeof AbortController !== 'undefined') {
+            try {
+                controller = new AbortController();
+            } catch (e) {
+                controller = null;
+            }
+        }
+
+        historyController = controller;
+        historyAbortForSave = false;
+
         writeDiagnostic('HISTORY LOAD START', {
             endpoint: '/api/history',
-            reason: 'automatic_or_manual'
+            reason: 'automatic_or_manual',
+            abort_supported: !!controller
         });
 
-        historyLoading = request('/api/history', 'GET')
+        var thisHistoryRequest;
+
+        thisHistoryRequest = request(
+            '/api/history',
+            'GET',
+            null,
+            controller
+        )
             .then(function (data) {
                 var history = data.history || [];
 
@@ -1308,6 +1349,17 @@
                 return true;
             })
             .catch(function (error) {
+                // Це не помилка мережі: GET перервано навмисно,
+                // щоб швидше зберегти новий локальний таймкод.
+                if (historyAbortForSave) {
+                    writeDiagnostic('HISTORY LOAD PREEMPTED', {
+                        reason: 'local_save_priority',
+                        error: error.message
+                    });
+
+                    return false;
+                }
+
                 writeDiagnostic('HISTORY LOAD FAILURE', {
                     endpoint: '/api/history',
                     error: error.message
@@ -1328,15 +1380,22 @@
                 return false;
             })
             .then(function (result) {
-                historyLoading = null;
+                // Не очищаємо стан іншого запиту, якщо він уже почався.
+                if (historyLoading === thisHistoryRequest) {
+                    historyLoading = null;
+                    historyController = null;
+                    historyAbortForSave = false;
+                }
 
-                // Після завершення GET дозволяємо черзі POST працювати.
+                // Відразу запускаємо пріоритетне збереження.
                 if (hasQueuedSaves()) {
-                    scheduleSaveDrain(200);
+                    scheduleSaveDrain(0);
                 }
 
                 return result;
             });
+
+        historyLoading = thisHistoryRequest;
 
         return historyLoading;
     }
@@ -1384,6 +1443,18 @@
 
                 scheduleHistorySync(SYNC_INTERVAL);
             } else {
+                // Якщо GET був перерваний заради POST,
+                // не вважаємо це мережевою помилкою.
+                if (historyAbortForSave || hasQueuedSaves() || saveRunning) {
+                    writeDiagnostic('AUTOMATIC SYNC DEFERRED', {
+                        reason: 'save_has_priority',
+                        queue_size: Object.keys(saveQueue).length
+                    });
+
+                    scheduleHistorySync(SYNC_INTERVAL);
+                    return;
+                }
+
                 retryCount++;
 
                 var retryDelay = Math.min(
@@ -1448,7 +1519,8 @@
                 Lampa.Utils.hash
             ),
             automatic_sync_interval: SYNC_INTERVAL,
-            save_queue_enabled: true,
+            priority_save_queue_enabled: true,
+            abort_history_for_save: true,
             save_retry_enabled: true
         });
 

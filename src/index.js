@@ -70,40 +70,6 @@ export default {
                 });
             }
 
-
-
-
-            
-            // TEMPORARY API WRITE TEST
-            if (path === "/api/test-write" && method === "GET") {
-                const userId = "test_user";
-                const id = "test_api_002";
-
-                await env.DB.prepare(`
-                    INSERT INTO watch_history (
-                        id, user_id, movie_id, movie_type,
-                        title, time, duration, updated_at
-                    )
-                    VALUES (?, ?, ?, ?, ?, ?, ?, unixepoch())
-                    ON CONFLICT(id) DO UPDATE SET
-                        time = excluded.time,
-                        updated_at = unixepoch()
-                `).bind(
-                    id,
-                    userId,
-                    "67890",
-                    "movie",
-                    "Тест запису через API",
-                    1200,
-                    5400
-                ).run();
-
-                return response({
-                    success: true,
-                    message: "API write test successful",
-                    id: id
-                });
-            }
             
             // Check database binding
             if (!env.DB) {

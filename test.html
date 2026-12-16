@@ -4,7 +4,7 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Lampa Sync — Реєстрація</title>
+<title>Lampa Sync — Перевірка</title>
 <style>
 body {
     background: #111;
@@ -12,74 +12,75 @@ body {
     font-family: Arial, sans-serif;
     padding: 20px;
 }
-button {
+input, button {
+    box-sizing: border-box;
     width: 100%;
-    padding: 16px;
+    padding: 14px;
+    margin: 10px 0;
+    border-radius: 8px;
+    font-size: 16px;
+}
+input {
+    background: #222;
+    color: white;
+    border: 1px solid #555;
+}
+button {
     background: #6c5ce7;
     color: white;
     border: 0;
-    border-radius: 8px;
-    font-size: 17px;
-}
-input {
-    width: 100%;
-    box-sizing: border-box;
-    padding: 14px;
-    margin: 12px 0;
-    border-radius: 8px;
-    border: 1px solid #555;
-    background: #222;
-    color: white;
 }
 pre {
-    white-space: pre-wrap;
-    overflow-wrap: anywhere;
     background: #222;
     padding: 14px;
-    border-radius: 8px;
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
 }
 </style>
 </head>
 <body>
-
 <h2>Lampa Sync</h2>
-<p>Створення облікового запису</p>
+<p>Введи токен свого нового облікового запису.</p>
 
-<input id="device" value="Мій основний пристрій"
-       placeholder="Назва пристрою">
+<input id="token" type="password" placeholder="Токен доступу">
 
-<button onclick="register()">Створити обліковий запис</button>
+<button onclick="check()">Перевірити авторизацію</button>
 
 <pre id="result">Очікування...</pre>
 
 <script>
-async function register() {
+async function check() {
+    const token = document.getElementById("token").value.trim();
     const output = document.getElementById("result");
-    output.textContent = "Створення облікового запису...";
+
+    if (!token) {
+        output.textContent = "Введи токен.";
+        return;
+    }
+
+    output.textContent = "Перевірка...";
 
     try {
-        const response = await fetch(
-            "https://lampa-sync-api.unclezhenya24.workers.dev/api/register",
+        const res = await fetch(
+            "https://lampa-sync-api.unclezhenya24.workers.dev/api/me",
             {
-                method: "POST",
                 headers: {
-                    "Content-Type": "application/json"
-                },
-                body: JSON.stringify({
-                    device_name: document.getElementById("device").value
-                })
+                    "Authorization": "Bearer " + token
+                }
             }
         );
 
-        const data = await response.json();
+        const data = await res.json();
 
         output.textContent = JSON.stringify(data, null, 2);
 
+        if (data.success) {
+            document.getElementById("token").value = "";
+        }
     } catch (error) {
         output.textContent = "Помилка: " + error.message;
     }
 }
 </script>
-
 </body>
 </html>

@@ -4,7 +4,7 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Lampa Sync — Перевірка</title>
+<title>Lampa Sync</title>
 <style>
 body {
     background: #111;
@@ -16,7 +16,7 @@ input, button {
     box-sizing: border-box;
     width: 100%;
     padding: 14px;
-    margin: 10px 0;
+    margin: 8px 0;
     border-radius: 8px;
     font-size: 16px;
 }
@@ -36,51 +36,100 @@ pre {
     white-space: pre-wrap;
     overflow-wrap: anywhere;
 }
+hr {
+    border-color: #444;
+    margin: 25px 0;
+}
 </style>
 </head>
 <body>
+
 <h2>Lampa Sync</h2>
-<p>Введи токен свого нового облікового запису.</p>
 
-<input id="token" type="password" placeholder="Токен доступу">
+<h3>Мій обліковий запис</h3>
+<input id="ownerToken" type="password"
+placeholder="Токен основного пристрою">
+<button onclick="createCode()">Створити код прив'язки</button>
 
-<button onclick="check()">Перевірити авторизацію</button>
+<hr>
+
+<h3>Підключити новий пристрій</h3>
+<input id="deviceName" placeholder="Назва пристрою">
+<input id="pairCode" inputmode="numeric"
+maxlength="8" placeholder="8-значний код">
+<button onclick="pairDevice()">Підключити пристрій</button>
 
 <pre id="result">Очікування...</pre>
 
 <script>
-async function check() {
-    const token = document.getElementById("token").value.trim();
+const API = "https://lampa-sync-api.unclezhenya24.workers.dev";
+
+async function createCode() {
+    const token = document.getElementById("ownerToken").value.trim();
     const output = document.getElementById("result");
 
     if (!token) {
-        output.textContent = "Введи токен.";
+        output.textContent = "Введи токен основного пристрою.";
         return;
     }
 
-    output.textContent = "Перевірка...";
+    output.textContent = "Створюємо код...";
 
     try {
-        const res = await fetch(
-            "https://lampa-sync-api.unclezhenya24.workers.dev/api/me",
-            {
-                headers: {
-                    "Authorization": "Bearer " + token
-                }
+        const res = await fetch(API + "/api/pairing-code", {
+            method: "POST",
+            headers: {
+                "Authorization": "Bearer " + token
             }
-        );
+        });
+
+        const data = await res.json();
+        output.textContent = JSON.stringify(data, null, 2);
+    } catch (e) {
+        output.textContent = "Помилка: " + e.message;
+    }
+}
+
+async function pairDevice() {
+    const code = document.getElementById("pairCode").value.trim();
+    const name = document.getElementById("deviceName").value.trim();
+    const output = document.getElementById("result");
+
+    if (!code || code.length !== 8) {
+        output.textContent = "Введи правильний 8-значний код.";
+        return;
+    }
+
+    output.textContent = "Підключаємо пристрій...";
+
+    try {
+        const res = await fetch(API + "/api/pair", {
+            method: "POST",
+            headers: {
+                "Content-Type": "application/json"
+            },
+            body: JSON.stringify({
+                code: code,
+                device_name: name || "Новий пристрій"
+            })
+        });
 
         const data = await res.json();
 
-        output.textContent = JSON.stringify(data, null, 2);
-
         if (data.success) {
-            document.getElementById("token").value = "";
+            output.textContent =
+                "Пристрій успішно підключено!\n" +
+                "Назва: " + data.device_name + "\n" +
+                "ID користувача: " + data.user_id + "\n\n" +
+                "Токен отримано. Збережи його в надійному місці.";
+        } else {
+            output.textContent = JSON.stringify(data, null, 2);
         }
-    } catch (error) {
-        output.textContent = "Помилка: " + error.message;
+    } catch (e) {
+        output.textContent = "Помилка: " + e.message;
     }
 }
 </script>
+
 </body>
 </html>

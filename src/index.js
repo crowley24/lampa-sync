@@ -7,7 +7,7 @@ const CORS_HEADERS = {
     "Cache-Control": "no-store"
 };
 
-const VERSION = "2.0.0";
+const VERSION = "2.0.1";
 const PAIRING_LIFETIME = 600;
 
 function response(data, status = 200) {
@@ -93,6 +93,14 @@ async function createPairingCode(env, userId) {
     throw new Error("Could not generate pairing code");
 }
 
+/*
+ * Authentication
+ *
+ * Важливо:
+ * Прибрано синхронний UPDATE last_used з кожного запиту.
+ * Це зменшує кількість операцій запису в D1.
+ * Перевірка токена та ідентифікація пристрою залишаються.
+ */
 async function authenticate(request, env) {
     const authorization = request.headers.get("Authorization") || "";
     const match = authorization.match(/^Bearer\s+(.+)$/i);
@@ -114,14 +122,6 @@ async function authenticate(request, env) {
 
     if (!device) return null;
 
-    await env.DB.prepare(`
-        UPDATE device_tokens
-        SET last_used = unixepoch()
-        WHERE id = ?
-    `)
-    .bind(device.id)
-    .run();
-
     return {
         user_id: device.user_id,
         device_id: device.id,
@@ -138,7 +138,6 @@ async function resolveUser(request, env, url) {
     }
 
     // Legacy compatibility.
-    // This fallback is not token-protected.
     return getUserId(request, url) || null;
 }
 
@@ -199,7 +198,7 @@ async function pairDevice(env, body) {
     const codeHash = await hash(code);
     const now = Math.floor(Date.now() / 1000);
 
-    // Atomically consume the code: it can only be used once.
+    // Код можна використати лише один раз.
     const pairing = await env.DB.prepare(`
         UPDATE pairing_codes
         SET used_at = ?

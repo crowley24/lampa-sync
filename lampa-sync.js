@@ -1,17 +1,17 @@
 
 /**
- * Lampa Sync 1.1.7
+ * Lampa Sync 1.1.8
  * Shared Token Synchronization
  * Just+ Player / VIY / Android Lampa Timeline
- * Automatic Movie ID Detection
+ * Original Title Hash Restoration
  * Cross-device Watch History
  * Cloudflare Workers + D1
  */
 (function () {
     'use strict';
 
-    if (window.lampa_sync_plugin_117) return;
-    window.lampa_sync_plugin_117 = true;
+    if (window.lampa_sync_plugin_118) return;
+    window.lampa_sync_plugin_118 = true;
 
     var API = 'https://lampa-sync-api.unclezhenya24.workers.dev';
 
@@ -67,7 +67,6 @@
 
             var timer = setTimeout(function () {
                 if (finished) return;
-
                 finished = true;
 
                 reject(new Error(
@@ -84,7 +83,7 @@
                             data = JSON.parse(text);
                         } catch (e) {
                             throw new Error(
-                                'Сервер повернув некоректну відповідь. HTTP ' +
+                                'Некоректна відповідь сервера. HTTP ' +
                                 response.status
                             );
                         }
@@ -107,7 +106,6 @@
 
                     finished = true;
                     clearTimeout(timer);
-
                     resolve(result);
                 })
                 .catch(function (error) {
@@ -115,7 +113,6 @@
 
                     finished = true;
                     clearTimeout(timer);
-
                     reject(error);
                 });
         });
@@ -143,13 +140,10 @@
             options.body = JSON.stringify(body);
         }
 
-        return fetchJson(
-            API + path,
-            options,
-            20000
-        ).then(function (result) {
-            return result.data;
-        });
+        return fetchJson(API + path, options, 20000)
+            .then(function (result) {
+                return result.data;
+            });
     }
 
     // --------------------------------------------------
@@ -183,6 +177,22 @@
         );
     }
 
+    // Назва, з якої Lampa створює справжній Timeline hash.
+    function getOriginalTimelineTitle(card) {
+        card = card || getCurrentCard();
+
+        if (!card) return '';
+
+        if (card.original_name) {
+            return String(card.original_name);
+        }
+
+        return String(
+            card.original_title ||
+            ''
+        );
+    }
+
     // --------------------------------------------------
     // MOVIE ID DETECTION
     // --------------------------------------------------
@@ -204,9 +214,7 @@
 
         var card = getCurrentCard();
 
-        if (!card || !card.id) {
-            return '';
-        }
+        if (!card || !card.id) return '';
 
         try {
             if (
@@ -283,6 +291,41 @@
     }
 
     // --------------------------------------------------
+    // REAL LAMPA HASH
+    // --------------------------------------------------
+
+    function makeTimelineHash(item, parsed) {
+        if (!item || !item.title) return '';
+
+        var originalTitle = String(item.title);
+
+        var isTv = getMovieType(parsed.card) === 'tv';
+
+        var source;
+
+        if (isTv) {
+            if (!parsed.season || !parsed.episode) {
+                return '';
+            }
+
+            // Повторюємо формулу Lampa:
+            // [season, separator, episode, original_name].join('')
+            source = [
+                parsed.season,
+                parsed.season > 10 ? ':' : '',
+                parsed.episode,
+                originalTitle
+            ].join('');
+        } else {
+            // Для фільмів Lampa використовує:
+            // Utils.hash(card.original_title)
+            source = originalTitle;
+        }
+
+        return String(Lampa.Utils.hash(source) || '');
+    }
+
+    // --------------------------------------------------
     // DIAGNOSTICS
     // --------------------------------------------------
 
@@ -307,17 +350,15 @@
     }
 
     function saveDiagnostic(event, data, road) {
-        var active = getCurrentCard();
-
         diagnosticText =
-            'LAMPA SYNC 1.1.7 DIAGNOSTICS\n' +
+            'LAMPA SYNC 1.1.8 DIAGNOSTICS\n' +
             '============================\n\n' +
             'ROAD DATA:\n' +
             safeStringify(road) +
             '\n\nEVENT DATA:\n' +
             safeStringify(data) +
             '\n\nCURRENT CARD:\n' +
-            safeStringify(active) +
+            safeStringify(getCurrentCard()) +
             '\n\nFULL EVENT:\n' +
             safeStringify(event);
     }
@@ -403,8 +444,7 @@
             .catch(function (error) {
                 if (showMessage) {
                     notify(
-                        'Помилка авторизації: ' +
-                        error.message,
+                        'Помилка авторизації: ' + error.message,
                         'error',
                         10000
                     );
@@ -415,7 +455,7 @@
     }
 
     // --------------------------------------------------
-    // SETTINGS REGISTRATION
+    // SETTINGS
     // --------------------------------------------------
 
     function registerSettings() {
@@ -451,7 +491,7 @@
             },
             field: {
                 name: 'Спільний токен доступу',
-                description: 'Використовуй однаковий токен на всіх пристроях'
+                description: 'Однаковий токен на всіх пристроях'
             },
             onChange: function () {
                 setTimeout(function () {
@@ -494,16 +534,12 @@
             data = data.data;
         }
 
-        if (!data || !data.road) {
-            return;
-        }
+        if (!data || !data.road) return;
 
         var road = data.road;
         var hash = String(data.hash || '');
 
-        if (hash && remoteHashes[hash]) {
-            return;
-        }
+        if (hash && remoteHashes[hash]) return;
 
         var movieId = makeMovieId(road);
 
@@ -517,14 +553,8 @@
             return;
         }
 
-        var time = Math.floor(
-            Number(road.time) || 0
-        );
-
-        var duration = Math.floor(
-            Number(road.duration) || 0
-        );
-
+        var time = Math.floor(Number(road.time) || 0);
+        var duration = Math.floor(Number(road.duration) || 0);
         var percent = Number(road.percent) || 0;
 
         if (duration <= 0) return;
@@ -536,20 +566,34 @@
             Math.floor(percent)
         ].join('_');
 
-        if (lastSaved[movieId] === signature) {
-            return;
-        }
+        if (lastSaved[movieId] === signature) return;
 
         lastSaved[movieId] = signature;
 
         var currentCard = getCurrentCard();
+        var originalTitle = getOriginalTimelineTitle(currentCard);
+
+        if (!originalTitle) {
+            saveDiagnostic(event, data, road);
+
+            notify(
+                'Не знайдено оригінальну назву для Timeline. Діагностику підготовлено.'
+            );
+
+            delete lastSaved[movieId];
+            return;
+        }
 
         request('/api/history', 'POST', {
             movie_id: movieId,
             movie_type: getMovieType(
                 road.card || currentCard
             ),
-            title: getTitle(),
+
+            // Важливо: зберігаємо original_title/original_name,
+            // а не локалізований title.
+            title: originalTitle,
+
             time: time,
             duration: duration
         })
@@ -558,7 +602,8 @@
                 '[Lampa Sync] Saved:',
                 movieId,
                 time,
-                duration
+                duration,
+                originalTitle
             );
 
             notify(
@@ -585,25 +630,17 @@
     // REMOTE HISTORY RESTORE
     // --------------------------------------------------
 
-    function makeRemoteHash(movieId) {
-        var hash = Lampa.Utils.hash(
-            'lampa_sync_' + movieId
-        );
-
-        return String(hash || 1);
-    }
-
     function applyRemoteItem(item) {
-        if (!item || !item.movie_id) return;
+        if (!item || !item.movie_id) return false;
 
         var parsed = parseMovieId(item.movie_id);
 
-        if (!parsed.card) return;
+        if (!parsed.card) return false;
 
         var time = Number(item.time) || 0;
         var duration = Number(item.duration) || 0;
 
-        if (duration <= 0 || time <= 0) return;
+        if (duration <= 0 || time <= 0) return false;
 
         var isTv = getMovieType(parsed.card) === 'tv';
 
@@ -611,20 +648,36 @@
             isTv &&
             (!parsed.season || !parsed.episode)
         ) {
-            return;
+            return false;
         }
 
-        var hash = makeRemoteHash(item.movie_id);
+        // Використовуємо справжній hash Lampa,
+        // а не штучний hash із movie_id.
+        var hash = makeTimelineHash(item, parsed);
+
+        if (!hash) {
+            console.warn(
+                '[Lampa Sync] Cannot calculate Timeline hash:',
+                item.movie_id,
+                item.title
+            );
+
+            return false;
+        }
 
         var params = {
             hash: hash,
+
             percent: Math.min(
                 100,
                 Math.round(time / duration * 100)
             ),
+
             time: time,
             duration: duration,
+
             updated: Number(item.updated_at || 0) * 1000,
+
             card: parsed.card,
             received: true
         };
@@ -638,14 +691,27 @@
 
         try {
             Lampa.Timeline.update(params);
+
+            console.log(
+                '[Lampa Sync] Restored:',
+                item.movie_id,
+                'hash:',
+                hash,
+                'time:',
+                time
+            );
+
+            return true;
         } catch (error) {
             console.warn(
                 '[Lampa Sync] Timeline restore error:',
                 error
             );
-        }
 
-        delete remoteHashes[hash];
+            return false;
+        } finally {
+            delete remoteHashes[hash];
+        }
     }
 
     function loadRemoteHistory() {
@@ -667,25 +733,29 @@
             .then(function (data) {
                 var history = data.history || [];
                 var restored = 0;
+                var skipped = 0;
 
                 history.forEach(function (item) {
-                    if (
-                        item.movie_id &&
-                        Number(item.duration) > 0
-                    ) {
-                        applyRemoteItem(item);
+                    if (applyRemoteItem(item)) {
                         restored++;
+                    } else {
+                        skipped++;
                     }
                 });
 
                 console.log(
-                    '[Lampa Sync] Remote history loaded:',
-                    restored
+                    '[Lampa Sync] History result:',
+                    {
+                        total: history.length,
+                        restored: restored,
+                        skipped: skipped
+                    }
                 );
 
                 notify(
-                    'Синхронізовано записів: ' + restored,
-                    'success'
+                    'Відновлено прогрес: ' + restored +
+                    '. Пропущено: ' + skipped,
+                    restored > 0 ? 'success' : 'default'
                 );
             })
             .catch(function (error) {
@@ -746,7 +816,7 @@
         }
 
         console.log(
-            '[Lampa Sync] Plugin 1.1.7 initialized'
+            '[Lampa Sync] Plugin 1.1.8 initialized'
         );
 
         if (getToken()) {

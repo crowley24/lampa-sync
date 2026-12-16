@@ -1,18 +1,20 @@
 
 /**
- * Lampa Sync 1.1.9
+ * Lampa Sync 1.2.0
  * Shared Token Synchronization
  * Just+ Player / VIY / Android Lampa Timeline
  * Original Title Hash Restoration
  * Cross-device Watch History
- * Improved Authentication and Persistent Diagnostics
+ * Automatic Background History Refresh
+ * Newer Progress Protection
+ * Network Retry and Diagnostics
  * Cloudflare Workers + D1
  */
 (function () {
     'use strict';
 
-    if (window.lampa_sync_plugin_119) return;
-    window.lampa_sync_plugin_119 = true;
+    if (window.lampa_sync_plugin_120) return;
+    window.lampa_sync_plugin_120 = true;
 
     var API = 'https://lampa-sync-api.unclezhenya24.workers.dev';
 
@@ -25,10 +27,31 @@
     var DIAGNOSTIC_DATA_KEY = 'lampa_sync_diagnostic_data';
     var CHECK_KEY = 'lampa_sync_check_connection';
 
+    var VERSION = '1.2.0';
+
+    // Автоматичне оновлення історії.
+    var SYNC_INTERVAL = 30000;
+
+    // Мінімальний і максимальний інтервали повторної спроби.
+    var RETRY_MIN = 30000;
+    var RETRY_MAX = 300000;
+
+    // Захист локального прогресу після невдалої відправки.
+    var LOCAL_PROTECTION_TIME = 300000;
+
     var remoteHashes = {};
     var lastSaved = {};
+    var lastLocalSaved = {};
+    var lastRemoteState = {};
+    var localChanges = {};
+    var pendingSaves = {};
+
     var initialized = false;
     var diagnosticText = '';
+
+    var historyLoading = null;
+    var syncTimer = null;
+    var retryCount = 0;
 
     // --------------------------------------------------
     // NOTIFICATIONS
@@ -97,12 +120,11 @@
             '\n\n';
 
         diagnosticText =
-            'LAMPA SYNC 1.1.9 DIAGNOSTICS\n' +
+            'LAMPA SYNC ' + VERSION + ' DIAGNOSTICS\n' +
             '============================\n\n' +
             entry +
             previous;
 
-        // Зберігаємо останні діагностичні записи.
         diagnosticText = diagnosticText.substring(0, 16000);
 
         try {
@@ -111,10 +133,17 @@
                 diagnosticText
             );
         } catch (e) {
-            console.warn('[Lampa Sync] Diagnostic storage error:', e);
+            console.warn(
+                '[Lampa Sync] Diagnostic storage error:',
+                e
+            );
         }
 
-        console.log('[Lampa Sync] Diagnostic:', eventName, details || {});
+        console.log(
+            '[Lampa Sync] Diagnostic:',
+            eventName,
+            details || {}
+        );
     }
 
     function saveDiagnostic(event, data, road) {
@@ -235,7 +264,11 @@
                         if (!response.ok || data.success === false) {
                             throw new Error(
                                 'HTTP ' + response.status + ': ' +
-                                (data.error || data.message || 'Помилка сервера')
+                                (
+                                    data.error ||
+                                    data.message ||
+                                    'Помилка сервера'
+                                )
                             );
                         }
 
@@ -403,7 +436,10 @@
                 }
             }
         } catch (error) {
-            console.warn('[Lampa Sync] Timeline.link error:', error);
+            console.warn(
+                '[Lampa Sync] Timeline.link error:',
+                error
+            );
         }
 
         var type = card.original_name ? 'tv' : 'movie';
@@ -485,7 +521,10 @@
             });
 
             if (showMessage) {
-                notify('Введи спільний токен Lampa Sync', 'error');
+                notify(
+                    'Введи спільний токен Lampa Sync',
+                    'error'
+                );
             }
 
             return Promise.reject(
@@ -607,7 +646,6 @@
             }
         });
 
-        // Нова кнопка ручної перевірки.
         Lampa.SettingsApi.addParam({
             component: COMPONENT,
             param: {
@@ -663,7 +701,14 @@
         var road = data.road;
         var hash = String(data.hash || '');
 
-        if (hash && remoteHashes[hash]) return;
+        // Не відправляємо назад щойно відновлений прогрес.
+        if (
+            hash &&
+            remoteHashes[hash] &&
+            remoteHashes[hash] > Date.now()
+        ) {
+            return;
+        }
 
         var movieId = makeMovieId(road);
 
@@ -708,6 +753,11 @@
             return;
         }
 
+        var localChangeTime = Date.now();
+
+        localChanges[movieId] = localChangeTime;
+        pendingSaves[movieId] = true;
+
         writeDiagnostic('TIMELINE SAVE START', {
             movie_id: movieId,
             time: time,
@@ -725,6 +775,19 @@
             duration: duration
         })
         .then(function () {
+            delete pendingSaves[movieId];
+
+            if (
+                localChanges[movieId] === localChangeTime
+            ) {
+                delete localChanges[movieId];
+            }
+
+            lastLocalSaved[movieId] = [
+                time,
+                duration
+            ].join('_');
+
             writeDiagnostic('TIMELINE SAVE SUCCESS', {
                 movie_id: movieId,
                 time: time,
@@ -745,19 +808,28 @@
             );
         })
         .catch(function (error) {
-            delete lastSaved[movieId];
+            delete pendingSaves[movieId];
+
+            // Зберігаємо локальний захист на час повторної спроби.
+            localChanges[movieId] = localChangeTime;
 
             writeDiagnostic('TIMELINE SAVE FAILURE', {
                 movie_id: movieId,
                 error: error.message
             });
 
-            console.warn('[Lampa Sync] Save error:', error);
+            console.warn(
+                '[Lampa Sync] Save error:',
+                error
+            );
 
             notify(
                 'Помилка збереження: ' + error.message,
                 'error'
             );
+
+            // Дозволяємо повторне збереження при наступній події.
+            delete lastSaved[movieId];
         });
     }
 
@@ -786,6 +858,68 @@
             return false;
         }
 
+        var movieId = String(item.movie_id);
+        var remoteUpdated = Number(item.updated_at || 0) * 1000;
+
+        // Не чіпаємо фільм, прогрес якого зараз відправляється.
+        if (pendingSaves[movieId]) {
+            return false;
+        }
+
+        // Не дозволяємо старому серверному прогресу
+        // перезаписати нещодавню локальну зміну.
+        if (localChanges[movieId]) {
+            var localChangeTime = localChanges[movieId];
+
+            if (
+                Date.now() - localChangeTime <
+                LOCAL_PROTECTION_TIME
+            ) {
+                if (
+                    remoteUpdated <
+                    localChangeTime - 1500
+                ) {
+                    return false;
+                }
+
+                delete localChanges[movieId];
+            } else {
+                delete localChanges[movieId];
+            }
+        }
+
+        var localSignature = [
+            time,
+            duration
+        ].join('_');
+
+        // Якщо це наш власний успішно відправлений прогрес,
+        // повторно застосовувати його не потрібно.
+        if (
+            lastLocalSaved[movieId] === localSignature
+        ) {
+            lastRemoteState[movieId] = [
+                time,
+                duration,
+                remoteUpdated
+            ].join('_');
+
+            return false;
+        }
+
+        var remoteSignature = [
+            time,
+            duration,
+            remoteUpdated
+        ].join('_');
+
+        // Не застосовуємо незмінений серверний запис повторно.
+        if (
+            lastRemoteState[movieId] === remoteSignature
+        ) {
+            return false;
+        }
+
         var hash = makeTimelineHash(item, parsed);
 
         if (!hash) {
@@ -809,7 +943,7 @@
             time: time,
             duration: duration,
 
-            updated: Number(item.updated_at || 0) * 1000,
+            updated: remoteUpdated,
 
             card: parsed.card,
             received: true
@@ -820,10 +954,14 @@
             params.episode = parsed.episode;
         }
 
-        remoteHashes[hash] = true;
+        // Блокуємо зворотне відправлення відновленого прогресу.
+        var blockUntil = Date.now() + 5000;
+        remoteHashes[hash] = blockUntil;
 
         try {
             Lampa.Timeline.update(params);
+
+            lastRemoteState[movieId] = remoteSignature;
 
             console.log(
                 '[Lampa Sync] Restored:',
@@ -834,8 +972,16 @@
                 time
             );
 
+            setTimeout(function () {
+                if (remoteHashes[hash] === blockUntil) {
+                    delete remoteHashes[hash];
+                }
+            }, 5100);
+
             return true;
         } catch (error) {
+            delete remoteHashes[hash];
+
             console.warn(
                 '[Lampa Sync] Timeline restore error:',
                 error
@@ -847,10 +993,12 @@
             });
 
             return false;
-        } finally {
-            delete remoteHashes[hash];
         }
     }
+
+    // --------------------------------------------------
+    // REMOTE HISTORY LOAD
+    // --------------------------------------------------
 
     function loadRemoteHistory() {
         if (!enabled() || !getToken()) {
@@ -869,18 +1017,28 @@
             !Lampa.Utils.hash
         ) {
             writeDiagnostic('TIMELINE API UNAVAILABLE', {});
-            console.warn('[Lampa Sync] Timeline API unavailable');
+
+            console.warn(
+                '[Lampa Sync] Timeline API unavailable'
+            );
 
             return Promise.resolve(false);
         }
 
+        // Не допускаємо паралельних завантажень історії.
+        if (historyLoading) {
+            return historyLoading;
+        }
+
         writeDiagnostic('HISTORY LOAD START', {
-            endpoint: '/api/history'
+            endpoint: '/api/history',
+            reason: 'automatic_or_manual'
         });
 
-        return request('/api/history', 'GET')
+        historyLoading = request('/api/history', 'GET')
             .then(function (data) {
                 var history = data.history || [];
+
                 var restored = 0;
                 var skipped = 0;
 
@@ -905,12 +1063,13 @@
                     result
                 );
 
-                notify(
-                    'Історія отримана: ' + history.length +
-                    '. Відновлено: ' + restored +
-                    '. Пропущено: ' + skipped,
-                    restored > 0 ? 'success' : 'default'
-                );
+                if (restored > 0) {
+                    notify(
+                        'Оновлено прогрес: ' + restored +
+                        ' із ' + history.length,
+                        'success'
+                    );
+                }
 
                 return true;
             })
@@ -933,7 +1092,91 @@
                 );
 
                 return false;
+            })
+            .then(function (result) {
+                historyLoading = null;
+                return result;
             });
+
+        return historyLoading;
+    }
+
+    // --------------------------------------------------
+    // AUTOMATIC BACKGROUND SYNCHRONIZATION
+    // --------------------------------------------------
+
+    function scheduleHistorySync(delay) {
+        if (syncTimer) {
+            clearTimeout(syncTimer);
+            syncTimer = null;
+        }
+
+        if (!initialized) return;
+
+        syncTimer = setTimeout(
+            runScheduledHistorySync,
+            delay
+        );
+    }
+
+    function runScheduledHistorySync() {
+        syncTimer = null;
+
+        if (!initialized) return;
+
+        if (!enabled() || !getToken()) {
+            scheduleHistorySync(60000);
+            return;
+        }
+
+        writeDiagnostic('AUTOMATIC SYNC START', {
+            interval: SYNC_INTERVAL,
+            retry_count: retryCount
+        });
+
+        loadRemoteHistory().then(function (success) {
+            if (success) {
+                retryCount = 0;
+
+                writeDiagnostic('AUTOMATIC SYNC SUCCESS', {
+                    next_check_ms: SYNC_INTERVAL
+                });
+
+                scheduleHistorySync(SYNC_INTERVAL);
+            } else {
+                retryCount++;
+
+                var retryDelay = Math.min(
+                    RETRY_MAX,
+                    RETRY_MIN * Math.pow(
+                        2,
+                        Math.min(retryCount - 1, 4)
+                    )
+                );
+
+                writeDiagnostic('AUTOMATIC SYNC RETRY', {
+                    retry_count: retryCount,
+                    next_retry_ms: retryDelay
+                });
+
+                scheduleHistorySync(retryDelay);
+            }
+        });
+    }
+
+    function startAutomaticSync() {
+        if (!initialized) return;
+
+        retryCount = 0;
+
+        writeDiagnostic('AUTOMATIC SYNC ENABLED', {
+            interval_ms: SYNC_INTERVAL,
+            retry_min_ms: RETRY_MIN,
+            retry_max_ms: RETRY_MAX
+        });
+
+        // Першу перевірку виконуємо через 30 секунд.
+        scheduleHistorySync(SYNC_INTERVAL);
     }
 
     // --------------------------------------------------
@@ -957,14 +1200,15 @@
         registerSettings();
 
         writeDiagnostic('PLUGIN INITIALIZED', {
-            version: '1.1.9',
+            version: VERSION,
             enabled: enabled(),
             token_present: !!getToken(),
             timeline_available: !!Lampa.Timeline,
             hash_available: !!(
                 Lampa.Utils &&
                 Lampa.Utils.hash
-            )
+            ),
+            automatic_sync_interval: SYNC_INTERVAL
         });
 
         Lampa.Timeline.listener.follow(
@@ -991,12 +1235,14 @@
         }
 
         console.log(
-            '[Lampa Sync] Plugin 1.1.9 initialized'
+            '[Lampa Sync] Plugin ' + VERSION + ' initialized'
         );
 
         if (getToken()) {
             loadRemoteHistory();
         }
+
+        startAutomaticSync();
     }
 
     if (window.appready) {

@@ -1,14 +1,7 @@
 
-
-/**
- * LAMPA SYNC API 1.0
- * Cloudflare Workers + D1
- * Personal Sync Token Authentication
- */
-
-const corsHeaders = {
+const CORS_HEADERS = {
     "Access-Control-Allow-Origin": "*",
-    "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
+    "Access-Control-Allow-Methods": "GET, POST, PUT, DELETE, OPTIONS",
     "Access-Control-Allow-Headers": "Content-Type, Authorization",
     "Content-Type": "application/json; charset=utf-8"
 };
@@ -16,180 +9,269 @@ const corsHeaders = {
 function response(data, status = 200) {
     return new Response(JSON.stringify(data), {
         status,
-        headers: corsHeaders
+        headers: CORS_HEADERS
     });
 }
 
-function generateToken() {
-    const bytes = new Uint8Array(32);
-    crypto.getRandomValues(bytes);
-
-    return Array.from(bytes)
-        .map(b => b.toString(16).padStart(2, "0"))
-        .join("");
+function getUserId(request, url) {
+    return (
+        request.headers.get("X-User-Id") ||
+        url.searchParams.get("user_id") ||
+        ""
+    ).trim();
 }
 
-async function hashToken(token) {
-    const data = new TextEncoder().encode(token);
-    const hash = await crypto.subtle.digest("SHA-256", data);
-
-    return Array.from(new Uint8Array(hash))
-        .map(b => b.toString(16).padStart(2, "0"))
-        .join("");
-}
-
-async function authenticate(request, env) {
-    const authorization = request.headers.get("Authorization") || "";
-    const match = authorization.match(/^Bearer ([a-f0-9]{64})$/i);
-
-    if (!match) return null;
-
-    const tokenHash = await hashToken(match[1]);
-
-    return await env.DB.prepare(
-        "SELECT id FROM users WHERE token_hash = ?"
-    ).bind(tokenHash).first();
+async function readBody(request) {
+    try {
+        return await request.json();
+    } catch {
+        return null;
+    }
 }
 
 export default {
     async fetch(request, env) {
         const url = new URL(request.url);
-        const path = url.pathname;
+        const path = url.pathname.replace(/\/+$/, "") || "/";
 
         if (request.method === "OPTIONS") {
             return new Response(null, {
                 status: 204,
-                headers: corsHeaders
+                headers: CORS_HEADERS
             });
         }
 
+        if (!env.DB) {
+            return response({
+                success: false,
+                error: "D1 database binding DB is missing"
+            }, 500);
+        }
+
         try {
-            // API STATUS
-            if (path === "/" || path === "/api/status") {
+            // Health check
+            if (path === "/health" && request.method === "GET") {
+                const result = await env.DB
+                    .prepare("SELECT 1 AS status")
+                    .first();
+
                 return response({
                     success: true,
-                    service: "Lampa Sync API",
-                    version: "1.0",
-                    status: "online"
+                    status: "ok",
+                    database: result?.status === 1
                 });
             }
 
-            // CREATE ACCOUNT
-            if (path === "/api/register" && request.method === "POST") {
-                const token = generateToken();
-                const tokenHash = await hashToken(token);
-                const userId = crypto.randomUUID();
+            // Get watch history
+            if (
+                (path === "/history" || path === "/api/history") &&
+                request.method === "GET"
+            ) {
+                const userId = getUserId(request, url);
 
-                await env.DB.prepare(
-                    "INSERT INTO users (id, token_hash) VALUES (?, ?)"
-                ).bind(userId, tokenHash).run();
+                if (!userId) {
+                    return response({
+                        success: false,
+                        error: "user_id is required"
+                    }, 400);
+                }
 
-                return response({
-                    success: true,
-                    user_id: userId,
-                    sync_code: token,
-                    message: "Sync account created. Save your sync code!"
-                }, 201);
-            }
-
-            // AUTHENTICATION
-            const user = await authenticate(request, env);
-
-            if (!user) {
-                return response({
-                    success: false,
-                    error: "Invalid or missing sync code"
-                }, 401);
-            }
-
-            // DOWNLOAD HISTORY
-            if (path === "/api/sync" && request.method === "GET") {
-                const result = await env.DB.prepare(
-                    `SELECT item_id, payload, updated_at
-                     FROM watch_history
-                     WHERE user_id = ?
-                     ORDER BY updated_at DESC`
-                ).bind(user.id).all();
-
-                const items = (result.results || []).map(row => ({
-                    item_id: row.item_id,
-                    data: JSON.parse(row.payload),
-                    updated_at: row.updated_at
-                }));
+                const result = await env.DB
+                    .prepare(`
+                        SELECT
+                            id,
+                            user_id,
+                            movie_id,
+                            movie_type,
+                            title,
+                            time,
+                            duration,
+                            updated_at
+                        FROM watch_history
+                        WHERE user_id = ?
+                        ORDER BY updated_at DESC
+                    `)
+                    .bind(userId)
+                    .all();
 
                 return response({
                     success: true,
-                    count: items.length,
-                    items
+                    history: result.results || []
                 });
             }
 
-            // UPLOAD / UPDATE HISTORY
-            if (path === "/api/sync" && request.method === "POST") {
-                const body = await request.json();
+            // Add or update watch history
+            if (
+                (path === "/history" || path === "/api/history") &&
+                (request.method === "POST" || request.method === "PUT")
+            ) {
+                const body = await readBody(request);
 
-                if (!Array.isArray(body.items)) {
+                if (!body) {
                     return response({
                         success: false,
-                        error: "The items field must be an array"
+                        error: "Invalid JSON body"
                     }, 400);
                 }
 
-                if (body.items.length > 500) {
+                const userId = String(
+                    body.user_id || request.headers.get("X-User-Id") || ""
+                ).trim();
+
+                const movieId = String(body.movie_id || "").trim();
+
+                if (!userId || !movieId) {
                     return response({
                         success: false,
-                        error: "Maximum 500 items per request"
+                        error: "user_id and movie_id are required"
                     }, 400);
                 }
 
-                let saved = 0;
+                const id = String(
+                    body.id || `${userId}_${movieId}`
+                );
 
-                for (const item of body.items) {
-                    if (!item || typeof item !== "object" || Array.isArray(item)) {
-                        continue;
-                    }
+                const movieType = body.movie_type
+                    ? String(body.movie_type)
+                    : null;
 
-                    const itemId = String(item.item_id || item.id || "");
+                const title = body.title
+                    ? String(body.title)
+                    : null;
 
-                    if (!itemId || itemId.length > 255) {
-                        continue;
-                    }
+                const time = Math.max(
+                    0,
+                    Math.floor(Number(body.time) || 0)
+                );
 
-                    const payload = JSON.stringify(item);
+                const duration = Math.max(
+                    0,
+                    Math.floor(Number(body.duration) || 0)
+                );
 
-                    if (payload.length > 100000) {
-                        continue;
-                    }
+                await env.DB
+                    .prepare(`
+                        INSERT INTO watch_history (
+                            id,
+                            user_id,
+                            movie_id,
+                            movie_type,
+                            title,
+                            time,
+                            duration,
+                            updated_at
+                        )
+                        VALUES (?, ?, ?, ?, ?, ?, ?, unixepoch())
+                        ON CONFLICT(id) DO UPDATE SET
+                            user_id = excluded.user_id,
+                            movie_id = excluded.movie_id,
+                            movie_type = excluded.movie_type,
+                            title = excluded.title,
+                            time = excluded.time,
+                            duration = excluded.duration,
+                            updated_at = unixepoch()
+                    `)
+                    .bind(
+                        id,
+                        userId,
+                        movieId,
+                        movieType,
+                        title,
+                        time,
+                        duration
+                    )
+                    .run();
 
-                    await env.DB.prepare(
-                        `INSERT INTO watch_history
-                         (user_id, item_id, payload, updated_at)
-                         VALUES (?, ?, ?, datetime('now'))
-                         ON CONFLICT(user_id, item_id)
-                         DO UPDATE SET
-                           payload = excluded.payload,
-                           updated_at = datetime('now')`
-                    ).bind(user.id, itemId, payload).run();
+                return response({
+                    success: true,
+                    message: "History saved",
+                    id
+                });
+            }
 
-                    saved++;
+            // Delete one history entry
+            if (
+                (path === "/history" || path === "/api/history") &&
+                request.method === "DELETE"
+            ) {
+                const userId = getUserId(request, url);
+                const movieId = url.searchParams.get("movie_id");
+                const id = url.searchParams.get("id");
+
+                if (!userId || (!movieId && !id)) {
+                    return response({
+                        success: false,
+                        error: "user_id and movie_id or id are required"
+                    }, 400);
+                }
+
+                let result;
+
+                if (id) {
+                    result = await env.DB
+                        .prepare(`
+                            DELETE FROM watch_history
+                            WHERE user_id = ? AND id = ?
+                        `)
+                        .bind(userId, id)
+                        .run();
+                } else {
+                    result = await env.DB
+                        .prepare(`
+                            DELETE FROM watch_history
+                            WHERE user_id = ? AND movie_id = ?
+                        `)
+                        .bind(userId, movieId)
+                        .run();
                 }
 
                 return response({
                     success: true,
-                    saved,
-                    message: "History synchronized"
+                    deleted: result.meta?.changes || 0
+                });
+            }
+
+            // Delete all history for a user
+            if (
+                (path === "/history/clear" || path === "/api/history/clear") &&
+                request.method === "POST"
+            ) {
+                const body = await readBody(request);
+                const userId = String(
+                    body?.user_id || request.headers.get("X-User-Id") || ""
+                ).trim();
+
+                if (!userId) {
+                    return response({
+                        success: false,
+                        error: "user_id is required"
+                    }, 400);
+                }
+
+                const result = await env.DB
+                    .prepare(`
+                        DELETE FROM watch_history
+                        WHERE user_id = ?
+                    `)
+                    .bind(userId)
+                    .run();
+
+                return response({
+                    success: true,
+                    deleted: result.meta?.changes || 0
                 });
             }
 
             return response({
                 success: false,
-                error: "Endpoint not found"
+                error: "Route not found",
+                path
             }, 404);
 
         } catch (error) {
             return response({
                 success: false,
-                error: "Internal server error"
+                error: error.message || "Internal server error"
             }, 500);
         }
     }

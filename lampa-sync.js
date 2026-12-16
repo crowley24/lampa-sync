@@ -243,16 +243,26 @@
         var movieId = makeMovieId(road);
 
         if (!movieId) {
-            console.log(
-                '[Lampa Sync] Timeline road has no card:',
-                road
-            );
+    console.log(
+        '[Lampa Sync] ROAD DATA:',
+        JSON.stringify(road)
+    );
 
-            notify(
-                'Lampa Sync: отримано прогрес, але немає ID фільму'
-            );
+    console.log(
+        '[Lampa Sync] EVENT DATA:',
+        JSON.stringify(data)
+    );
 
-            return;
+    console.log(
+        '[Lampa Sync] CURRENT CARD:',
+        JSON.stringify(getCurrentCard())
+    );
+
+    notify(
+        'Lampa Sync: діагностика записана в консоль'
+    );
+
+    return;
         }
 
         var time = Math.floor(Number(road.time) || 0);

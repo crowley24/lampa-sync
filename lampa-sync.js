@@ -1,15 +1,16 @@
 
 /**
- * Lampa Sync 1.1.0
+ * Lampa Sync 1.1.1
  * External Player Timeline Synchronization
  * Just+ Player / Android Lampa Timeline
+ * Dual Timeline Listener + Diagnostics
  * Cloudflare Workers + D1
  */
 (function () {
     'use strict';
 
-    if (window.lampa_sync_plugin_110) return;
-    window.lampa_sync_plugin_110 = true;
+    if (window.lampa_sync_plugin_111) return;
+    window.lampa_sync_plugin_111 = true;
 
     var API = 'https://lampa-sync-api.unclezhenya24.workers.dev';
 
@@ -19,6 +20,7 @@
 
     var remoteHashes = {};
     var lastSaved = {};
+    var initialized = false;
 
     function notify(message, style) {
         if (window.Lampa && Lampa.Noty) {
@@ -211,26 +213,58 @@
             : 'movie';
     }
 
+    // Обробка обох форматів Timeline-подій
     function saveTimeline(event) {
         if (!enabled() || !getToken()) return;
 
         var data = event && event.data;
 
-        if (!data || !data.road) return;
+        if (data && data.target === 'timeline') {
+            data = data.data;
+        }
+
+        if (data && data.data && !data.road) {
+            data = data.data;
+        }
+
+        if (!data || !data.road) {
+            console.log(
+                '[Lampa Sync] Timeline event without road:',
+                event
+            );
+            return;
+        }
 
         var hash = String(data.hash || '');
 
         if (!hash || remoteHashes[hash]) return;
 
         var road = data.road;
-
         var movieId = makeMovieId(road);
 
-        if (!movieId) return;
+        if (!movieId) {
+            console.log(
+                '[Lampa Sync] Timeline road has no card:',
+                road
+            );
+
+            notify(
+                'Lampa Sync: отримано прогрес, але немає ID фільму'
+            );
+
+            return;
+        }
 
         var time = Math.floor(Number(road.time) || 0);
         var duration = Math.floor(Number(road.duration) || 0);
         var percent = Number(road.percent) || 0;
+
+        console.log('[Lampa Sync] Timeline detected:', {
+            movieId: movieId,
+            time: time,
+            duration: duration,
+            percent: percent
+        });
 
         if (duration <= 0) return;
         if (time < 3 && percent < 95) return;
@@ -270,7 +304,7 @@
 
             console.warn(
                 '[Lampa Sync] Save error:',
-                error.message
+                error
             );
 
             notify(
@@ -392,24 +426,48 @@
     }
 
     function init() {
+        if (initialized) return;
+
         if (
             !window.Lampa ||
             !Lampa.SettingsApi ||
             !Lampa.Timeline ||
             !Lampa.Timeline.listener
         ) {
+            console.warn(
+                '[Lampa Sync] Required Lampa APIs unavailable'
+            );
             return;
         }
 
+        initialized = true;
+
         registerSettings();
 
+        // Основний Timeline listener
         Lampa.Timeline.listener.follow(
             'update',
             saveTimeline
         );
 
+        // Додатковий глобальний listener
+        if (Lampa.Listener && Lampa.Listener.follow) {
+            Lampa.Listener.follow(
+                'state:changed',
+                function (event) {
+                    if (
+                        event &&
+                        event.data &&
+                        event.data.target === 'timeline'
+                    ) {
+                        saveTimeline(event);
+                    }
+                }
+            );
+        }
+
         console.log(
-            '[Lampa Sync] Plugin 1.1.0 initialized'
+            '[Lampa Sync] Plugin 1.1.1 initialized'
         );
 
         if (getToken()) {
@@ -419,9 +477,14 @@
 
     if (window.appready) {
         init();
-    } else {
+    } else if (
+        window.Lampa &&
+        Lampa.Listener &&
+        Lampa.Listener.follow
+    ) {
         Lampa.Listener.follow('app', function (event) {
             if (event.type === 'ready') init();
         });
     }
+
 })();

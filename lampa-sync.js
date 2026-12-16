@@ -1,14 +1,15 @@
 
 /**
- * Lampa Sync 1.0.0
+ * Lampa Sync 1.0.1
  * Cross-device watch progress synchronization
  * Cloudflare Workers + D1
+ * Settings compatibility fix
  */
 (function () {
     'use strict';
 
-    if (window.lampa_sync_plugin_100) return;
-    window.lampa_sync_plugin_100 = true;
+    if (window.lampa_sync_plugin_101) return;
+    window.lampa_sync_plugin_101 = true;
 
     var API = 'https://lampa-sync-api.unclezhenya24.workers.dev';
     var COMPONENT = 'lampa_sync';
@@ -82,7 +83,10 @@
                 );
             })
             .catch(function (error) {
-                notify('Помилка авторизації: ' + error.message, 'error');
+                notify(
+                    'Помилка авторизації: ' + error.message,
+                    'error'
+                );
             });
     }
 
@@ -104,7 +108,7 @@
             },
             field: {
                 name: 'Увімкнути синхронізацію',
-                description: 'Автоматично синхронізувати перегляд'
+                description: 'Автоматична синхронізація перегляду'
             }
         });
 
@@ -113,6 +117,7 @@
             param: {
                 name: TOKEN_KEY,
                 type: 'input',
+                values: '',
                 placeholder: 'Встав токен пристрою',
                 default: ''
             },
@@ -189,11 +194,30 @@
         var s = activeSession;
 
         try {
-            Lampa.PlayerVideo.listener.remove('canplay', s.onCanPlay);
-            Lampa.PlayerVideo.listener.remove('timeupdate', s.onTimeUpdate);
-            Lampa.PlayerVideo.listener.remove('pause', s.onPause);
-            Lampa.PlayerVideo.listener.remove('ended', s.onEnded);
-            Lampa.Player.listener.remove('destroy', s.onDestroy);
+            Lampa.PlayerVideo.listener.remove(
+                'canplay',
+                s.onCanPlay
+            );
+
+            Lampa.PlayerVideo.listener.remove(
+                'timeupdate',
+                s.onTimeUpdate
+            );
+
+            Lampa.PlayerVideo.listener.remove(
+                'pause',
+                s.onPause
+            );
+
+            Lampa.PlayerVideo.listener.remove(
+                'ended',
+                s.onEnded
+            );
+
+            Lampa.Player.listener.remove(
+                'destroy',
+                s.onDestroy
+            );
         } catch (e) {}
 
         activeSession = null;
@@ -208,12 +232,16 @@
         if (session.saving) return;
 
         var video = getVideo();
+
         if (!video) return;
 
         var time = Number(video.currentTime) || 0;
         var duration = Number(video.duration) || 0;
 
-        if (!Number.isFinite(time) || !Number.isFinite(duration)) return;
+        if (!Number.isFinite(time) || !Number.isFinite(duration)) {
+            return;
+        }
+
         if (duration <= 0 || time < 3) return;
 
         session.lastSent = now;
@@ -227,7 +255,10 @@
             duration: Math.floor(duration)
         })
         .catch(function (error) {
-            console.warn('[Lampa Sync] Save error:', error.message);
+            console.warn(
+                '[Lampa Sync] Save error:',
+                error.message
+            );
         })
         .finally(function () {
             session.saving = false;
@@ -262,7 +293,9 @@
                 if (remoteTime <= localTime + 20) return;
 
                 // Avoid seeking to the very end of a completed video.
-                if (duration > 0 && remoteTime >= duration - 30) return;
+                if (duration > 0 && remoteTime >= duration - 30) {
+                    return;
+                }
 
                 try {
                     video.currentTime = remoteTime;
@@ -277,7 +310,10 @@
                 }
             })
             .catch(function (error) {
-                console.warn('[Lampa Sync] Load error:', error.message);
+                console.warn(
+                    '[Lampa Sync] Load error:',
+                    error.message
+                );
             });
     }
 
@@ -289,7 +325,9 @@
         var content = getContent(data || {});
 
         if (!content) {
-            console.warn('[Lampa Sync] Не вдалося визначити ID фільму');
+            console.warn(
+                '[Lampa Sync] Не вдалося визначити ID фільму'
+            );
             return;
         }
 
@@ -304,8 +342,8 @@
 
         session.onCanPlay = function () {
             if (session.remoteLoaded) return;
-            session.remoteLoaded = true;
 
+            session.remoteLoaded = true;
             loadRemoteProgress(session);
         };
 
@@ -328,12 +366,30 @@
 
         activeSession = session;
 
-        Lampa.PlayerVideo.listener.follow('canplay', session.onCanPlay);
-        Lampa.PlayerVideo.listener.follow('timeupdate', session.onTimeUpdate);
-        Lampa.PlayerVideo.listener.follow('pause', session.onPause);
-        Lampa.PlayerVideo.listener.follow('ended', session.onEnded);
+        Lampa.PlayerVideo.listener.follow(
+            'canplay',
+            session.onCanPlay
+        );
 
-        Lampa.Player.listener.follow('destroy', session.onDestroy);
+        Lampa.PlayerVideo.listener.follow(
+            'timeupdate',
+            session.onTimeUpdate
+        );
+
+        Lampa.PlayerVideo.listener.follow(
+            'pause',
+            session.onPause
+        );
+
+        Lampa.PlayerVideo.listener.follow(
+            'ended',
+            session.onEnded
+        );
+
+        Lampa.Player.listener.follow(
+            'destroy',
+            session.onDestroy
+        );
 
         console.log(
             '[Lampa Sync] Playback:',
@@ -347,9 +403,12 @@
 
         registerSettings();
 
-        Lampa.Player.listener.follow('start', playerStart);
+        Lampa.Player.listener.follow(
+            'start',
+            playerStart
+        );
 
-        console.log('[Lampa Sync] Plugin 1.0.0 initialized');
+        console.log('[Lampa Sync] Plugin 1.0.1 initialized');
     }
 
     if (window.appready) {

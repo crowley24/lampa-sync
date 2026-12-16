@@ -1,5 +1,6 @@
+
 /**
- * Lampa Sync 1.2.6
+ * Lampa Sync 1.2.7
  * Premium Settings UI
  * Shared Token Synchronization
  * Just+ Player / VIY / Android Lampa Timeline
@@ -19,8 +20,8 @@
 (function () {
     'use strict';
 
-    if (window.lampa_sync_plugin_126) return;
-    window.lampa_sync_plugin_126 = true;
+    if (window.lampa_sync_plugin_127) return;
+    window.lampa_sync_plugin_127 = true;
 
     var API = 'https://lampa-sync-api.unclezhenya24.workers.dev';
     var COMPONENT = 'lampa_sync';
@@ -33,7 +34,7 @@
     var DIAGNOSTIC_DATA_KEY = 'lampa_sync_diagnostic_data';
     var CHECK_KEY = 'lampa_sync_check_connection';
 
-    var VERSION = '1.2.6';
+    var VERSION = '1.2.7';
 
     var SYNC_INTERVAL = 120000;
     var RETRY_MIN = 30000;
@@ -422,7 +423,8 @@
                 throw error;
             });
     }
-        // --------------------------------------------------
+
+    // --------------------------------------------------
     // CURRENT CARD
     // --------------------------------------------------
 
@@ -466,10 +468,45 @@
     }
 
     // --------------------------------------------------
+    // MOVIE TYPE
+    // --------------------------------------------------
+
+    function getMovieType(card, fallback) {
+        if (card && typeof card === 'object') {
+            if (
+                card.original_name ||
+                card.name_original ||
+                card.media_type === 'tv' ||
+                card.type === 'tv'
+            ) {
+                return 'tv';
+            }
+
+            if (
+                card.original_title ||
+                card.media_type === 'movie' ||
+                card.type === 'movie'
+            ) {
+                return 'movie';
+            }
+        }
+
+        if (fallback === 'tv' || fallback === 'movie') {
+            return fallback;
+        }
+
+        return /(^|_)tv_/.test(String(card))
+            ? 'tv'
+            : 'movie';
+    }
+
+    // --------------------------------------------------
     // MOVIE ID DETECTION
     // --------------------------------------------------
 
     function makeMovieId(road) {
+        var card = getCurrentCard();
+
         if (road && road.card) {
             var id = String(road.card);
 
@@ -483,8 +520,6 @@
 
             return id;
         }
-
-        var card = getCurrentCard();
 
         if (!card || !card.id) return '';
 
@@ -525,19 +560,9 @@
             );
         }
 
-        var type = card.original_name ? 'tv' : 'movie';
+        var type = getMovieType(card);
 
         return type + '_' + String(card.id);
-    }
-
-    function getMovieType(card) {
-        if (card && typeof card === 'object') {
-            return card.original_name ? 'tv' : 'movie';
-        }
-
-        return /(^|_)tv_/.test(String(card))
-            ? 'tv'
-            : 'movie';
     }
 
     function parseMovieId(value) {
@@ -570,7 +595,12 @@
         if (!item || !item.title) return '';
 
         var originalTitle = String(item.title);
-        var isTv = getMovieType(parsed.card) === 'tv';
+
+        var isTv = getMovieType(
+            parsed.card,
+            item.movie_type
+        ) === 'tv';
+
         var source;
 
         if (isTv) {
@@ -677,7 +707,21 @@
     // --------------------------------------------------
 
     function flushSaveQueueImmediately() {
-        if (!enabled() || !getToken()) return;
+        if (!enabled() || !getToken()) {
+            immediateSaveRequested = false;
+            return;
+        }
+
+        if (!hasQueuedSaves()) {
+            immediateSaveRequested = false;
+
+            writeDiagnostic('PLAYER CLOSE — NO QUEUED SAVES', {
+                save_running: saveRunning,
+                history_loading: !!historyLoading
+            });
+
+            return;
+        }
 
         immediateSaveRequested = true;
 
@@ -689,8 +733,6 @@
             retry_timer_pending: !!saveRetryTimer
         });
 
-        // Закриття плеєра має пріоритет над відкладеним повтором.
-        // Тайм-аути HTTP залишаються незмінними.
         if (saveRetryTimer) {
             clearTimeout(saveRetryTimer);
             saveRetryTimer = null;
@@ -773,7 +815,11 @@
 
     function drainSaveQueue() {
         if (saveRunning) return;
-        if (!enabled() || !getToken()) return;
+
+        if (!enabled() || !getToken()) {
+            immediateSaveRequested = false;
+            return;
+        }
 
         if (historyLoading) {
             if (historyAbortForSave && historyController) {
@@ -785,8 +831,6 @@
             return;
         }
 
-        // Якщо закриття плеєра запросило негайне збереження,
-        // не чекаємо таймера повторної спроби.
         if (saveRetryTimer) {
             if (!immediateSaveRequested) return;
 
@@ -918,14 +962,13 @@
                     7000
                 );
 
-                // Після невдалого POST повертаємося до звичайного
-                // механізму повторів, без циклу миттєвих запитів.
                 immediateSaveRequested = false;
 
                 scheduleSaveRetry(retryDelay);
             });
     }
-        // --------------------------------------------------
+
+    // --------------------------------------------------
     // AUTHENTICATION
     // --------------------------------------------------
 
@@ -1087,7 +1130,6 @@
             icon: '<svg viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="2"><path d="M20 7v5h-5"/><path d="M4 17v-5h5"/><path d="M5.6 9A7 7 0 0 1 18 6l2 6"/><path d="M18.4 15A7 7 0 0 1 6 18l-2-6"/></svg>'
         });
 
-        // Загальні налаштування
         Lampa.SettingsApi.addParam({
             component: COMPONENT,
             param: {
@@ -1128,7 +1170,6 @@
             }
         });
 
-        // Обліковий запис
         Lampa.SettingsApi.addParam({
             component: COMPONENT,
             param: {
@@ -1160,7 +1201,6 @@
             }
         });
 
-        // Дії
         Lampa.SettingsApi.addParam({
             component: COMPONENT,
             param: {
@@ -1176,7 +1216,6 @@
             }
         });
 
-        // Діагностика
         Lampa.SettingsApi.addParam({
             component: COMPONENT,
             param: {
@@ -1295,7 +1334,8 @@
         var payload = {
             movie_id: movieId,
             movie_type: getMovieType(
-                road.card || currentCard
+                road.card || currentCard,
+                getMovieType(currentCard)
             ),
             title: originalTitle,
             time: time,
@@ -1304,6 +1344,7 @@
 
         writeDiagnostic('TIMELINE SAVE START', {
             movie_id: movieId,
+            movie_type: payload.movie_type,
             time: time,
             duration: duration,
             title: originalTitle
@@ -1332,7 +1373,10 @@
 
         if (duration <= 0 || time <= 0) return false;
 
-        var isTv = getMovieType(parsed.card) === 'tv';
+        var isTv = getMovieType(
+            parsed.card,
+            item.movie_type
+        ) === 'tv';
 
         if (isTv && (!parsed.season || !parsed.episode)) {
             return false;
@@ -1429,6 +1473,8 @@
             console.log(
                 '[Lampa Sync] Restored:',
                 item.movie_id,
+                'type:',
+                isTv ? 'tv' : 'movie',
                 'hash:',
                 hash,
                 'time:',
@@ -1458,7 +1504,8 @@
             return false;
         }
     }
-        // --------------------------------------------------
+
+    // --------------------------------------------------
     // REMOTE HISTORY LOAD
     // --------------------------------------------------
 
@@ -1589,6 +1636,10 @@
                 if (historyAbortForSave) {
                     historyLastOutcome = 'preempted';
 
+                    // Перерване локальним збереженням завантаження
+                    // не повинно залишати ручне сповіщення на потім.
+                    historyNotifyOnComplete = false;
+
                     writeDiagnostic('HISTORY LOAD PREEMPTED', {
                         reason: 'local_save_priority',
                         error: error.message
@@ -1599,6 +1650,7 @@
 
                 if (error.name === 'AbortError') {
                     historyLastOutcome = 'aborted';
+                    historyNotifyOnComplete = false;
 
                     writeDiagnostic('HISTORY LOAD ABORTED', {
                         reason: 'request_aborted',
@@ -1642,8 +1694,10 @@
 
                 if (hasQueuedSaves()) {
                     scheduleSaveDrain(
-                        immediateSaveRequested ? 0 : 0
+                        immediateSaveRequested ? 0 : 100
                     );
+                } else if (!saveRunning) {
+                    immediateSaveRequested = false;
                 }
 
                 return result;
@@ -1802,7 +1856,6 @@
         );
 
         // Реєстрація обробника закриття плеєра.
-        // Після закриття запускаємо пріоритетне збереження.
         playerCloseListenerRegistered = false;
 
         if (
@@ -1820,9 +1873,8 @@
                             history_loading: !!historyLoading
                         });
 
-                        setTimeout(function () {
-                            flushSaveQueueImmediately();
-                        }, 0);
+                        // Запускаємо негайно, без додаткового setTimeout.
+                        flushSaveQueueImmediately();
                     }
                 );
 
@@ -1886,7 +1938,8 @@
             immediate_save_on_player_close: true,
             player_close_listener_registered: playerCloseListenerRegistered,
             save_retry_enabled: true,
-            improved_get_timeout: GET_TIMEOUT,
+            get_timeout: GET_TIMEOUT,
+            post_timeout: POST_TIMEOUT,
             duplicate_connection_check_protection: true
         });
 

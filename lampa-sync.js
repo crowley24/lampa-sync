@@ -1,6 +1,5 @@
-
 /**
- * Lampa Sync 1.2.7
+ * Lampa Sync 1.2.8
  * Premium Settings UI
  * Shared Token Synchronization
  * Just+ Player / VIY / Android Lampa Timeline
@@ -14,14 +13,16 @@
  * Automatic Save Retry
  * Improved GET Timeout and Request Control
  * Duplicate Connection Check Protection
- * Network Retry and Diagnostics
+ * Advanced Server Diagnostics
+ * Response Time / Request ID / Server Timing
+ * Recent Error History
  * Cloudflare Workers + D1
  */
 (function () {
     'use strict';
 
-    if (window.lampa_sync_plugin_127) return;
-    window.lampa_sync_plugin_127 = true;
+    if (window.lampa_sync_plugin_128) return;
+    window.lampa_sync_plugin_128 = true;
 
     var API = 'https://lampa-sync-api.unclezhenya24.workers.dev';
     var COMPONENT = 'lampa_sync';
@@ -33,8 +34,12 @@
     var DIAGNOSTIC_KEY = 'lampa_sync_copy_diagnostic';
     var DIAGNOSTIC_DATA_KEY = 'lampa_sync_diagnostic_data';
     var CHECK_KEY = 'lampa_sync_check_connection';
+    var SERVER_CHECK_KEY = 'lampa_sync_check_server';
 
-    var VERSION = '1.2.7';
+    var DIAGNOSTIC_METRICS_KEY = 'lampa_sync_diagnostic_metrics';
+    var DIAGNOSTIC_ERRORS_KEY = 'lampa_sync_diagnostic_errors';
+
+    var VERSION = '1.2.8';
 
     var SYNC_INTERVAL = 120000;
     var RETRY_MIN = 30000;
@@ -79,6 +84,9 @@
     var syncTimer = null;
     var retryCount = 0;
 
+    var lastRequestMetrics = {};
+    var recentErrors = [];
+
     // --------------------------------------------------
     // NOTIFICATIONS
     // --------------------------------------------------
@@ -110,6 +118,89 @@
         return String(
             Lampa.Storage.get(TOKEN_KEY, '') || ''
         ).trim();
+    }
+
+    // --------------------------------------------------
+    // DIAGNOSTIC STORAGE
+    // --------------------------------------------------
+
+    function loadDiagnosticMetrics() {
+        try {
+            var stored = Lampa.Storage.get(
+                DIAGNOSTIC_METRICS_KEY,
+                {}
+            );
+
+            if (stored && typeof stored === 'object') {
+                lastRequestMetrics = stored;
+            }
+        } catch (e) {}
+    }
+
+    function saveDiagnosticMetrics() {
+        try {
+            Lampa.Storage.set(
+                DIAGNOSTIC_METRICS_KEY,
+                lastRequestMetrics
+            );
+        } catch (e) {}
+    }
+
+    function loadRecentErrors() {
+        try {
+            var stored = Lampa.Storage.get(
+                DIAGNOSTIC_ERRORS_KEY,
+                []
+            );
+
+            if (Array.isArray(stored)) {
+                recentErrors = stored.slice(0, 10);
+            }
+        } catch (e) {
+            recentErrors = [];
+        }
+    }
+
+    function saveRecentErrors() {
+        try {
+            Lampa.Storage.set(
+                DIAGNOSTIC_ERRORS_KEY,
+                recentErrors.slice(0, 10)
+            );
+        } catch (e) {}
+    }
+
+    function rememberError(path, method, error, metrics) {
+        var entry = {
+            time: new Date().toISOString(),
+            path: path || '',
+            method: method || '',
+            error: error && error.message
+                ? error.message
+                : String(error || 'Unknown error'),
+            error_name: error && error.name
+                ? error.name
+                : '',
+            timeout: !!(error && error.isTimeout),
+            aborted: !!(
+                error &&
+                error.name === 'AbortError'
+            ),
+            response_time_ms: metrics
+                ? metrics.response_time_ms
+                : null,
+            http_status: metrics
+                ? metrics.http_status
+                : null,
+            request_id: metrics
+                ? metrics.request_id
+                : null
+        };
+
+        recentErrors.unshift(entry);
+        recentErrors = recentErrors.slice(0, 10);
+
+        saveRecentErrors();
     }
 
     // --------------------------------------------------
@@ -185,16 +276,48 @@
         });
     }
 
+    function getDiagnosticSummary() {
+        return {
+            plugin_version: VERSION,
+            api: API,
+            enabled: enabled(),
+            token_present: !!getToken(),
+            automatic_refresh_enabled: autoRefreshEnabled(),
+            automatic_refresh_interval_ms: SYNC_INTERVAL,
+            get_timeout_ms: GET_TIMEOUT,
+            post_timeout_ms: POST_TIMEOUT,
+            last_requests: lastRequestMetrics,
+            recent_errors: recentErrors,
+            save_queue_size: Object.keys(saveQueue).length,
+            save_running: saveRunning,
+            history_loading: !!historyLoading,
+            history_last_outcome: historyLastOutcome
+        };
+    }
+
     function getDiagnostic() {
+        var history = '';
+
         try {
-            return String(
+            history = String(
                 Lampa.Storage.get(DIAGNOSTIC_DATA_KEY, '') ||
                 diagnosticText ||
                 ''
             );
         } catch (e) {
-            return diagnosticText;
+            history = diagnosticText;
         }
+
+        return (
+            'LAMPA SYNC ' + VERSION + ' — ПОВНА ДІАГНОСТИКА\n' +
+            '============================================\n\n' +
+            'ПОТОЧНИЙ СТАН:\n' +
+            safeStringify(getDiagnosticSummary()) +
+            '\n\n' +
+            'ЖУРНАЛ ПОДІЙ:\n' +
+            '============================================\n\n' +
+            history
+        );
     }
 
     function copyDiagnostic() {
@@ -268,6 +391,7 @@
             var finished = false;
             var timer = null;
             var controller = externalController || null;
+            var requestStarted = Date.now();
 
             if (
                 !controller &&
@@ -294,6 +418,8 @@
                     timer = null;
                 }
 
+                error.responseTimeMs = Date.now() - requestStarted;
+
                 reject(error);
             }
 
@@ -318,32 +444,64 @@
 
             fetch(url, options)
                 .then(function (response) {
+                    var requestId =
+                        response.headers.get('X-Request-Id') || '';
+
+                    var serverTiming =
+                        response.headers.get('Server-Timing') || '';
+
+                    var httpStatus = response.status;
+
                     return response.text().then(function (text) {
                         var data;
 
                         try {
                             data = JSON.parse(text);
                         } catch (e) {
-                            throw new Error(
+                            var parseError = new Error(
                                 'Некоректна відповідь сервера. HTTP ' +
-                                response.status
+                                httpStatus
                             );
+
+                            parseError.httpStatus = httpStatus;
+                            parseError.requestId = requestId;
+                            parseError.serverTiming = serverTiming;
+
+                            throw parseError;
                         }
 
+                        var metrics = {
+                            response_time_ms: Date.now() - requestStarted,
+                            http_status: httpStatus,
+                            request_id: requestId || null,
+                            server_timing: serverTiming || null
+                        };
+
                         if (!response.ok || data.success === false) {
-                            throw new Error(
-                                'HTTP ' + response.status + ': ' +
+                            var responseError = new Error(
+                                'HTTP ' + httpStatus + ': ' +
                                 (
                                     data.error ||
                                     data.message ||
                                     'Помилка сервера'
                                 )
                             );
+
+                            responseError.httpStatus = httpStatus;
+                            responseError.requestId = requestId;
+                            responseError.serverTiming = serverTiming;
+                            responseError.responseTimeMs =
+                                metrics.response_time_ms;
+
+                            throw responseError;
                         }
 
                         return {
                             data: data,
-                            status: response.status
+                            status: httpStatus,
+                            duration_ms: metrics.response_time_ms,
+                            request_id: requestId,
+                            server_timing: serverTiming
                         };
                     });
                 })
@@ -361,6 +519,11 @@
                 })
                 .catch(function (error) {
                     if (finished) return;
+
+                    if (!error.responseTimeMs) {
+                        error.responseTimeMs =
+                            Date.now() - requestStarted;
+                    }
 
                     finishError(error);
                 });
@@ -401,23 +564,52 @@
             controller
         )
             .then(function (result) {
-                writeDiagnostic('HTTP SUCCESS', {
+                var metrics = {
                     path: path,
                     method: method,
+                    response_time_ms: result.duration_ms,
                     http_status: result.status,
+                    request_id: result.request_id || null,
+                    server_timing: result.server_timing || null,
+                    history_count: Array.isArray(result.data.history)
+                        ? result.data.history.length
+                        : null,
                     success: result.data.success
-                });
+                };
+
+                lastRequestMetrics[path] = metrics;
+                saveDiagnosticMetrics();
+
+                writeDiagnostic('HTTP SUCCESS', metrics);
 
                 return result.data;
             })
             .catch(function (error) {
+                var metrics = {
+                    path: path,
+                    method: method,
+                    response_time_ms: error.responseTimeMs || null,
+                    http_status: error.httpStatus || null,
+                    request_id: error.requestId || null,
+                    server_timing: error.serverTiming || null
+                };
+
+                lastRequestMetrics[path] = metrics;
+                saveDiagnosticMetrics();
+
+                rememberError(path, method, error, metrics);
+
                 writeDiagnostic('HTTP ERROR', {
                     path: path,
                     method: method,
                     error: error.message,
                     error_name: error.name || '',
                     timeout: !!error.isTimeout,
-                    aborted: error.name === 'AbortError'
+                    aborted: error.name === 'AbortError',
+                    response_time_ms: metrics.response_time_ms,
+                    http_status: metrics.http_status,
+                    request_id: metrics.request_id,
+                    server_timing: metrics.server_timing
                 });
 
                 throw error;
@@ -967,8 +1159,7 @@
                 scheduleSaveRetry(retryDelay);
             });
     }
-
-    // --------------------------------------------------
+        // --------------------------------------------------
     // AUTHENTICATION
     // --------------------------------------------------
 
@@ -1008,7 +1199,8 @@
                 writeDiagnostic('AUTH SUCCESS', {
                     user_id: data.user_id || null,
                     device_name: data.device_name || null,
-                    success: data.success
+                    success: data.success,
+                    request_metrics: lastRequestMetrics['/api/me'] || null
                 });
 
                 notify(
@@ -1023,7 +1215,8 @@
             })
             .catch(function (error) {
                 writeDiagnostic('AUTH FAILURE', {
-                    error: error.message
+                    error: error.message,
+                    request_metrics: lastRequestMetrics['/api/me'] || null
                 });
 
                 if (showMessage) {
@@ -1084,6 +1277,94 @@
 
         notify('Перевіряю підключення...', 'default');
         verifyToken(true).catch(function () {});
+    }
+
+    // --------------------------------------------------
+    // SERVER AVAILABILITY CHECK
+    // --------------------------------------------------
+
+    function checkServer() {
+        var started = Date.now();
+
+        writeDiagnostic('SERVER CHECK START', {
+            endpoint: '/api/status',
+            api: API,
+            timeout_ms: GET_TIMEOUT
+        });
+
+        notify('Перевіряю сервер і базу даних...', 'default');
+
+        fetchJson(
+            API + '/api/status',
+            {
+                method: 'GET',
+                cache: 'no-store'
+            },
+            GET_TIMEOUT
+        )
+            .then(function (result) {
+                var metrics = {
+                    path: '/api/status',
+                    method: 'GET',
+                    response_time_ms: result.duration_ms,
+                    http_status: result.status,
+                    request_id: result.request_id || null,
+                    server_timing: result.server_timing || null,
+                    server_version: result.data.version || null,
+                    server_status: result.data.status || null,
+                    database: result.data.database === true,
+                    success: result.data.success === true
+                };
+
+                lastRequestMetrics['/api/status'] = metrics;
+                saveDiagnosticMetrics();
+
+                writeDiagnostic('SERVER CHECK SUCCESS', metrics);
+
+                notify(
+                    'Сервер доступний: ' +
+                    result.duration_ms + ' мс',
+                    'success'
+                );
+            })
+            .catch(function (error) {
+                var metrics = {
+                    path: '/api/status',
+                    method: 'GET',
+                    response_time_ms: error.responseTimeMs ||
+                        (Date.now() - started),
+                    http_status: error.httpStatus || null,
+                    request_id: error.requestId || null,
+                    server_timing: error.serverTiming || null
+                };
+
+                lastRequestMetrics['/api/status'] = metrics;
+                saveDiagnosticMetrics();
+
+                rememberError(
+                    '/api/status',
+                    'GET',
+                    error,
+                    metrics
+                );
+
+                writeDiagnostic('SERVER CHECK FAILURE', {
+                    endpoint: '/api/status',
+                    error: error.message,
+                    error_name: error.name || '',
+                    timeout: !!error.isTimeout,
+                    response_time_ms: metrics.response_time_ms,
+                    http_status: metrics.http_status,
+                    request_id: metrics.request_id,
+                    server_timing: metrics.server_timing
+                });
+
+                notify(
+                    'Помилка перевірки сервера: ' + error.message,
+                    'error',
+                    10000
+                );
+            });
     }
 
     // --------------------------------------------------
@@ -1163,7 +1444,7 @@
             },
             field: {
                 name: 'Автоматичне оновлення з інших пристроїв',
-                description: 'Перевіряти новий прогрес кожні 2 хвилини'
+                description: 'Перевіряти новий прогрес кожні 2 хвилини. Можна вимкнути.'
             },
             onChange: function () {
                 setTimeout(updateAutomaticRefresh, 200);
@@ -1209,10 +1490,25 @@
             },
             field: {
                 name: 'Перевірити підключення',
-                description: 'Перевірити токен і завантажити історію перегляду'
+                description: 'Перевірити токен, отримати історію та виміряти час відповіді API'
             },
             onChange: function () {
                 setTimeout(checkConnection, 100);
+            }
+        });
+
+        Lampa.SettingsApi.addParam({
+            component: COMPONENT,
+            param: {
+                name: SERVER_CHECK_KEY,
+                type: 'button'
+            },
+            field: {
+                name: 'Перевірити сервер',
+                description: 'Перевірити доступність Worker і бази даних без перевірки токена'
+            },
+            onChange: function () {
+                setTimeout(checkServer, 100);
             }
         });
 
@@ -1235,7 +1531,7 @@
             },
             field: {
                 name: 'Скопіювати діагностику',
-                description: 'Скопіювати технічний звіт для пошуку та виправлення помилок'
+                description: 'Скопіювати час відповіді API, Request ID, історію помилок і журнал подій'
             },
             onChange: function () {
                 setTimeout(copyDiagnostic, 100);
@@ -1601,7 +1897,15 @@
                 var result = {
                     total: history.length,
                     restored: restored,
-                    skipped: skipped
+                    skipped: skipped,
+                    response_time_ms:
+                        lastRequestMetrics['/api/history']
+                            ? lastRequestMetrics['/api/history'].response_time_ms
+                            : null,
+                    request_id:
+                        lastRequestMetrics['/api/history']
+                            ? lastRequestMetrics['/api/history'].request_id
+                            : null
                 };
 
                 historyLastOutcome = 'success';
@@ -1636,8 +1940,6 @@
                 if (historyAbortForSave) {
                     historyLastOutcome = 'preempted';
 
-                    // Перерване локальним збереженням завантаження
-                    // не повинно залишати ручне сповіщення на потім.
                     historyNotifyOnComplete = false;
 
                     writeDiagnostic('HISTORY LOAD PREEMPTED', {
@@ -1666,7 +1968,9 @@
                     endpoint: '/api/history',
                     error: error.message,
                     error_name: error.name || '',
-                    timeout: !!error.isTimeout
+                    timeout: !!error.isTimeout,
+                    request_metrics:
+                        lastRequestMetrics['/api/history'] || null
                 });
 
                 console.warn(
@@ -1848,6 +2152,10 @@
         }
 
         initialized = true;
+
+        loadDiagnosticMetrics();
+        loadRecentErrors();
+
         registerSettings();
 
         Lampa.Timeline.listener.follow(
@@ -1873,7 +2181,6 @@
                             history_loading: !!historyLoading
                         });
 
-                        // Запускаємо негайно, без додаткового setTimeout.
                         flushSaveQueueImmediately();
                     }
                 );
@@ -1940,7 +2247,11 @@
             save_retry_enabled: true,
             get_timeout: GET_TIMEOUT,
             post_timeout: POST_TIMEOUT,
-            duplicate_connection_check_protection: true
+            duplicate_connection_check_protection: true,
+            advanced_diagnostics: true,
+            request_timing: true,
+            request_id_capture: true,
+            recent_error_storage: true
         });
 
         console.log(

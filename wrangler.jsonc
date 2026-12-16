@@ -1,0 +1,15 @@
+
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "lampa-sync-api",
+  "main": "src/index.js",
+  "compatibility_date": "2026-12-16",
+  "d1_databases": [
+    {
+      "binding": "DB",
+      "database_name": "lampa-sync-db",
+      "database_id": "ВСТАВ_СВІЙ_D1_DATABASE_ID",
+      "migrations_dir": "migrations"
+    }
+  ]
+}

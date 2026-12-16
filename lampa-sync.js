@@ -1,17 +1,18 @@
 
 /**
- * Lampa Sync 1.1.8
+ * Lampa Sync 1.1.9
  * Shared Token Synchronization
  * Just+ Player / VIY / Android Lampa Timeline
  * Original Title Hash Restoration
  * Cross-device Watch History
+ * Improved Authentication and Persistent Diagnostics
  * Cloudflare Workers + D1
  */
 (function () {
     'use strict';
 
-    if (window.lampa_sync_plugin_118) return;
-    window.lampa_sync_plugin_118 = true;
+    if (window.lampa_sync_plugin_119) return;
+    window.lampa_sync_plugin_119 = true;
 
     var API = 'https://lampa-sync-api.unclezhenya24.workers.dev';
 
@@ -19,7 +20,10 @@
 
     var TOKEN_KEY = 'lampa_sync_token';
     var ENABLE_KEY = 'lampa_sync_enabled';
+
     var DIAGNOSTIC_KEY = 'lampa_sync_copy_diagnostic';
+    var DIAGNOSTIC_DATA_KEY = 'lampa_sync_diagnostic_data';
+    var CHECK_KEY = 'lampa_sync_check_connection';
 
     var remoteHashes = {};
     var lastSaved = {};
@@ -56,6 +60,145 @@
     }
 
     // --------------------------------------------------
+    // DIAGNOSTICS
+    // --------------------------------------------------
+
+    function safeStringify(value) {
+        try {
+            return JSON.stringify(value, function (key, val) {
+                if (/token|password|authorization|secret/i.test(key)) {
+                    return '[приховано]';
+                }
+
+                if (typeof val === 'function') {
+                    return '[function]';
+                }
+
+                return val;
+            }, 2);
+        } catch (e) {
+            return String(value);
+        }
+    }
+
+    function writeDiagnostic(eventName, details) {
+        var previous = '';
+
+        try {
+            previous = String(
+                Lampa.Storage.get(DIAGNOSTIC_DATA_KEY, '') || ''
+            );
+        } catch (e) {}
+
+        var entry =
+            '[' + new Date().toISOString() + ']\n' +
+            'EVENT: ' + eventName + '\n' +
+            safeStringify(details || {}) +
+            '\n\n';
+
+        diagnosticText =
+            'LAMPA SYNC 1.1.9 DIAGNOSTICS\n' +
+            '============================\n\n' +
+            entry +
+            previous;
+
+        // Зберігаємо останні діагностичні записи.
+        diagnosticText = diagnosticText.substring(0, 16000);
+
+        try {
+            Lampa.Storage.set(
+                DIAGNOSTIC_DATA_KEY,
+                diagnosticText
+            );
+        } catch (e) {
+            console.warn('[Lampa Sync] Diagnostic storage error:', e);
+        }
+
+        console.log('[Lampa Sync] Diagnostic:', eventName, details || {});
+    }
+
+    function saveDiagnostic(event, data, road) {
+        writeDiagnostic('TIMELINE EVENT', {
+            road: road,
+            data: data,
+            current_card: getCurrentCard(),
+            event: event
+        });
+    }
+
+    function getDiagnostic() {
+        try {
+            return String(
+                Lampa.Storage.get(DIAGNOSTIC_DATA_KEY, '') ||
+                diagnosticText ||
+                ''
+            );
+        } catch (e) {
+            return diagnosticText;
+        }
+    }
+
+    function copyDiagnostic() {
+        var text = getDiagnostic();
+
+        if (!text) {
+            notify('Діагностичних даних ще немає', 'default');
+            return;
+        }
+
+        if (
+            navigator.clipboard &&
+            navigator.clipboard.writeText
+        ) {
+            navigator.clipboard.writeText(text)
+                .then(function () {
+                    notify('Діагностику скопійовано', 'success');
+                })
+                .catch(copyDiagnosticFallback);
+        } else {
+            copyDiagnosticFallback();
+        }
+    }
+
+    function copyDiagnosticFallback() {
+        var text = getDiagnostic();
+
+        if (!text) {
+            notify('Діагностичних даних ще немає');
+            return;
+        }
+
+        var area = document.createElement('textarea');
+
+        area.value = text;
+        area.style.position = 'fixed';
+        area.style.left = '0';
+        area.style.top = '0';
+        area.style.width = '100%';
+        area.style.height = '200px';
+        area.style.zIndex = '999999';
+
+        document.body.appendChild(area);
+
+        area.focus();
+        area.select();
+
+        try {
+            var copied = document.execCommand('copy');
+
+            notify(
+                copied
+                    ? 'Діагностику скопійовано'
+                    : 'Не вдалося скопіювати діагностику'
+            );
+        } catch (e) {
+            notify('Не вдалося скопіювати текст');
+        }
+
+        area.remove();
+    }
+
+    // --------------------------------------------------
     // HTTP REQUEST
     // --------------------------------------------------
 
@@ -67,6 +210,7 @@
 
             var timer = setTimeout(function () {
                 if (finished) return;
+
                 finished = true;
 
                 reject(new Error(
@@ -142,7 +286,23 @@
 
         return fetchJson(API + path, options, 20000)
             .then(function (result) {
+                writeDiagnostic('HTTP SUCCESS', {
+                    path: path,
+                    method: method || 'GET',
+                    http_status: result.status,
+                    success: result.data.success
+                });
+
                 return result.data;
+            })
+            .catch(function (error) {
+                writeDiagnostic('HTTP ERROR', {
+                    path: path,
+                    method: method || 'GET',
+                    error: error.message
+                });
+
+                throw error;
             });
     }
 
@@ -177,7 +337,6 @@
         );
     }
 
-    // Назва, з якої Lampa створює справжній Timeline hash.
     function getOriginalTimelineTitle(card) {
         card = card || getCurrentCard();
 
@@ -187,10 +346,7 @@
             return String(card.original_name);
         }
 
-        return String(
-            card.original_title ||
-            ''
-        );
+        return String(card.original_title || '');
     }
 
     // --------------------------------------------------
@@ -247,10 +403,7 @@
                 }
             }
         } catch (error) {
-            console.warn(
-                '[Lampa Sync] Timeline.link error:',
-                error
-            );
+            console.warn('[Lampa Sync] Timeline.link error:', error);
         }
 
         var type = card.original_name ? 'tv' : 'movie';
@@ -308,8 +461,6 @@
                 return '';
             }
 
-            // Повторюємо формулу Lampa:
-            // [season, separator, episode, original_name].join('')
             source = [
                 parsed.season,
                 parsed.season > 10 ? ':' : '',
@@ -317,101 +468,10 @@
                 originalTitle
             ].join('');
         } else {
-            // Для фільмів Lampa використовує:
-            // Utils.hash(card.original_title)
             source = originalTitle;
         }
 
         return String(Lampa.Utils.hash(source) || '');
-    }
-
-    // --------------------------------------------------
-    // DIAGNOSTICS
-    // --------------------------------------------------
-
-    function safeStringify(value) {
-        try {
-            return JSON.stringify(value, function (key, val) {
-                if (
-                    /token|password|authorization|secret/i.test(key)
-                ) {
-                    return '[приховано]';
-                }
-
-                if (typeof val === 'function') {
-                    return '[function]';
-                }
-
-                return val;
-            }, 2);
-        } catch (e) {
-            return String(value);
-        }
-    }
-
-    function saveDiagnostic(event, data, road) {
-        diagnosticText =
-            'LAMPA SYNC 1.1.8 DIAGNOSTICS\n' +
-            '============================\n\n' +
-            'ROAD DATA:\n' +
-            safeStringify(road) +
-            '\n\nEVENT DATA:\n' +
-            safeStringify(data) +
-            '\n\nCURRENT CARD:\n' +
-            safeStringify(getCurrentCard()) +
-            '\n\nFULL EVENT:\n' +
-            safeStringify(event);
-    }
-
-    function copyDiagnostic() {
-        if (!diagnosticText) {
-            notify('Діагностичних даних ще немає');
-            return;
-        }
-
-        if (
-            navigator.clipboard &&
-            navigator.clipboard.writeText
-        ) {
-            navigator.clipboard.writeText(diagnosticText)
-                .then(function () {
-                    notify('Діагностику скопійовано', 'success');
-                })
-                .catch(copyDiagnosticFallback);
-        } else {
-            copyDiagnosticFallback();
-        }
-    }
-
-    function copyDiagnosticFallback() {
-        var area = document.createElement('textarea');
-
-        area.value = diagnosticText;
-        area.style.position = 'fixed';
-        area.style.left = '0';
-        area.style.top = '0';
-        area.style.width = '100%';
-        area.style.height = '200px';
-        area.style.zIndex = '999999';
-
-        document.body.appendChild(area);
-
-        area.focus();
-        area.select();
-
-        try {
-            var copied = document.execCommand('copy');
-
-            notify(
-                copied
-                    ? 'Діагностику скопійовано'
-                    : 'Не вдалося скопіювати діагностику'
-            );
-        } catch (e) {
-            notify('Не вдалося скопіювати текст');
-        }
-
-        area.remove();
     }
 
     // --------------------------------------------------
@@ -420,6 +480,10 @@
 
     function verifyToken(showMessage) {
         if (!getToken()) {
+            writeDiagnostic('AUTH ERROR', {
+                error: 'Токен не введено'
+            });
+
             if (showMessage) {
                 notify('Введи спільний токен Lampa Sync', 'error');
             }
@@ -429,22 +493,37 @@
             );
         }
 
+        writeDiagnostic('AUTH START', {
+            endpoint: '/api/me',
+            token_present: true
+        });
+
         return request('/api/me', 'GET')
             .then(function (data) {
+                writeDiagnostic('AUTH SUCCESS', {
+                    user_id: data.user_id || null,
+                    device_name: data.device_name || null,
+                    success: data.success
+                });
+
                 notify(
                     'Lampa Sync підключено: ' +
                     (data.device_name || 'пристрій'),
                     'success'
                 );
 
-                loadRemoteHistory();
-
-                return data;
+                return loadRemoteHistory().then(function () {
+                    return data;
+                });
             })
             .catch(function (error) {
+                writeDiagnostic('AUTH FAILURE', {
+                    error: error.message
+                });
+
                 if (showMessage) {
                     notify(
-                        'Помилка авторизації: ' + error.message,
+                        'Помилка підключення: ' + error.message,
                         'error',
                         10000
                     );
@@ -452,6 +531,34 @@
 
                 throw error;
             });
+    }
+
+    function checkConnection() {
+        writeDiagnostic('MANUAL CONNECTION CHECK', {
+            enabled: enabled(),
+            token_present: !!getToken(),
+            api: API
+        });
+
+        if (!enabled()) {
+            notify(
+                'Спочатку увімкни синхронізацію',
+                'error'
+            );
+            return;
+        }
+
+        if (!getToken()) {
+            notify(
+                'Спочатку введи спільний токен',
+                'error'
+            );
+            return;
+        }
+
+        notify('Перевіряю підключення...', 'default');
+
+        verifyToken(true).catch(function () {});
     }
 
     // --------------------------------------------------
@@ -496,7 +603,24 @@
             onChange: function () {
                 setTimeout(function () {
                     verifyToken(true).catch(function () {});
-                }, 300);
+                }, 500);
+            }
+        });
+
+        // Нова кнопка ручної перевірки.
+        Lampa.SettingsApi.addParam({
+            component: COMPONENT,
+            param: {
+                name: CHECK_KEY,
+                type: 'trigger',
+                default: false
+            },
+            field: {
+                name: 'Перевірити підключення',
+                description: 'Перевіряє токен і завантажує історію'
+            },
+            onChange: function () {
+                setTimeout(checkConnection, 200);
             }
         });
 
@@ -509,7 +633,7 @@
             },
             field: {
                 name: 'Скопіювати діагностику',
-                description: 'Копіює дані останньої події Timeline'
+                description: 'Копіює помилки та результати перевірок'
             },
             onChange: function () {
                 setTimeout(copyDiagnostic, 200);
@@ -584,20 +708,29 @@
             return;
         }
 
+        writeDiagnostic('TIMELINE SAVE START', {
+            movie_id: movieId,
+            time: time,
+            duration: duration,
+            title: originalTitle
+        });
+
         request('/api/history', 'POST', {
             movie_id: movieId,
             movie_type: getMovieType(
                 road.card || currentCard
             ),
-
-            // Важливо: зберігаємо original_title/original_name,
-            // а не локалізований title.
             title: originalTitle,
-
             time: time,
             duration: duration
         })
         .then(function () {
+            writeDiagnostic('TIMELINE SAVE SUCCESS', {
+                movie_id: movieId,
+                time: time,
+                duration: duration
+            });
+
             console.log(
                 '[Lampa Sync] Saved:',
                 movieId,
@@ -614,10 +747,12 @@
         .catch(function (error) {
             delete lastSaved[movieId];
 
-            console.warn(
-                '[Lampa Sync] Save error:',
-                error
-            );
+            writeDiagnostic('TIMELINE SAVE FAILURE', {
+                movie_id: movieId,
+                error: error.message
+            });
+
+            console.warn('[Lampa Sync] Save error:', error);
 
             notify(
                 'Помилка збереження: ' + error.message,
@@ -651,8 +786,6 @@
             return false;
         }
 
-        // Використовуємо справжній hash Lampa,
-        // а не штучний hash із movie_id.
         var hash = makeTimelineHash(item, parsed);
 
         if (!hash) {
@@ -708,6 +841,11 @@
                 error
             );
 
+            writeDiagnostic('TIMELINE RESTORE FAILURE', {
+                movie_id: item.movie_id,
+                error: error.message
+            });
+
             return false;
         } finally {
             delete remoteHashes[hash];
@@ -715,7 +853,14 @@
     }
 
     function loadRemoteHistory() {
-        if (!enabled() || !getToken()) return;
+        if (!enabled() || !getToken()) {
+            writeDiagnostic('HISTORY NOT STARTED', {
+                enabled: enabled(),
+                token_present: !!getToken()
+            });
+
+            return Promise.resolve(false);
+        }
 
         if (
             !Lampa.Timeline ||
@@ -723,13 +868,17 @@
             !Lampa.Utils ||
             !Lampa.Utils.hash
         ) {
-            console.warn(
-                '[Lampa Sync] Timeline API unavailable'
-            );
-            return;
+            writeDiagnostic('TIMELINE API UNAVAILABLE', {});
+            console.warn('[Lampa Sync] Timeline API unavailable');
+
+            return Promise.resolve(false);
         }
 
-        request('/api/history', 'GET')
+        writeDiagnostic('HISTORY LOAD START', {
+            endpoint: '/api/history'
+        });
+
+        return request('/api/history', 'GET')
             .then(function (data) {
                 var history = data.history || [];
                 var restored = 0;
@@ -743,22 +892,34 @@
                     }
                 });
 
+                var result = {
+                    total: history.length,
+                    restored: restored,
+                    skipped: skipped
+                };
+
+                writeDiagnostic('HISTORY LOAD SUCCESS', result);
+
                 console.log(
                     '[Lampa Sync] History result:',
-                    {
-                        total: history.length,
-                        restored: restored,
-                        skipped: skipped
-                    }
+                    result
                 );
 
                 notify(
-                    'Відновлено прогрес: ' + restored +
+                    'Історія отримана: ' + history.length +
+                    '. Відновлено: ' + restored +
                     '. Пропущено: ' + skipped,
                     restored > 0 ? 'success' : 'default'
                 );
+
+                return true;
             })
             .catch(function (error) {
+                writeDiagnostic('HISTORY LOAD FAILURE', {
+                    endpoint: '/api/history',
+                    error: error.message
+                });
+
                 console.warn(
                     '[Lampa Sync] History load error:',
                     error.message
@@ -767,8 +928,11 @@
                 notify(
                     'Помилка завантаження історії: ' +
                     error.message,
-                    'error'
+                    'error',
+                    10000
                 );
+
+                return false;
             });
     }
 
@@ -791,6 +955,17 @@
         initialized = true;
 
         registerSettings();
+
+        writeDiagnostic('PLUGIN INITIALIZED', {
+            version: '1.1.9',
+            enabled: enabled(),
+            token_present: !!getToken(),
+            timeline_available: !!Lampa.Timeline,
+            hash_available: !!(
+                Lampa.Utils &&
+                Lampa.Utils.hash
+            )
+        });
 
         Lampa.Timeline.listener.follow(
             'update',
@@ -816,7 +991,7 @@
         }
 
         console.log(
-            '[Lampa Sync] Plugin 1.1.8 initialized'
+            '[Lampa Sync] Plugin 1.1.9 initialized'
         );
 
         if (getToken()) {

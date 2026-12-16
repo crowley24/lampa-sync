@@ -1,6 +1,7 @@
 
 /**
- * Lampa Sync 1.2.3
+ * Lampa Sync 1.2.4
+ * Premium Settings UI
  * Shared Token Synchronization
  * Just+ Player / VIY / Android Lampa Timeline
  * Original Title Hash Restoration
@@ -16,32 +17,27 @@
 (function () {
     'use strict';
 
-    if (window.lampa_sync_plugin_123) return;
-    window.lampa_sync_plugin_123 = true;
+    if (window.lampa_sync_plugin_124) return;
+    window.lampa_sync_plugin_124 = true;
 
     var API = 'https://lampa-sync-api.unclezhenya24.workers.dev';
-
     var COMPONENT = 'lampa_sync';
 
     var TOKEN_KEY = 'lampa_sync_token';
     var ENABLE_KEY = 'lampa_sync_enabled';
-
     var AUTO_REFRESH_KEY = 'lampa_sync_auto_refresh';
 
     var DIAGNOSTIC_KEY = 'lampa_sync_copy_diagnostic';
     var DIAGNOSTIC_DATA_KEY = 'lampa_sync_diagnostic_data';
     var CHECK_KEY = 'lampa_sync_check_connection';
 
-    var VERSION = '1.2.3';
+    var VERSION = '1.2.4';
 
-    // Автоматичне оновлення кожні 2 хвилини.
     var SYNC_INTERVAL = 120000;
-
     var RETRY_MIN = 30000;
     var RETRY_MAX = 300000;
 
     var LOCAL_PROTECTION_TIME = 300000;
-
     var SAVE_RETRY_MIN = 10000;
     var SAVE_RETRY_MAX = 180000;
 
@@ -232,7 +228,6 @@
         area.style.zIndex = '999999';
 
         document.body.appendChild(area);
-
         area.focus();
         area.select();
 
@@ -531,9 +526,7 @@
         if (!item || !item.title) return '';
 
         var originalTitle = String(item.title);
-
         var isTv = getMovieType(parsed.card) === 'tv';
-
         var source;
 
         if (isTv) {
@@ -607,9 +600,7 @@
             return false;
         }
 
-        if (historyAbortForSave) {
-            return true;
-        }
+        if (historyAbortForSave) return true;
 
         historyAbortForSave = true;
 
@@ -638,7 +629,6 @@
 
     function enqueueSave(movieId, payload, signature, localChangeTime) {
         var previous = saveQueue[movieId];
-
         var attempts = 0;
 
         if (previous && previous.signature === signature) {
@@ -663,7 +653,6 @@
             queue_size: Object.keys(saveQueue).length
         });
 
-        // Новий локальний прогрес важливіший за GET історії.
         if (historyLoading) {
             interruptHistoryForSave(movieId);
             return;
@@ -676,10 +665,8 @@
 
     function drainSaveQueue() {
         if (saveRunning) return;
-
         if (!enabled() || !getToken()) return;
 
-        // GET має бути завершений або перерваний.
         if (historyLoading) {
             if (historyAbortForSave && historyController) {
                 try {
@@ -693,7 +680,6 @@
         if (saveRetryTimer) return;
 
         var ids = Object.keys(saveQueue);
-
         if (!ids.length) return;
 
         var movieId = ids[0];
@@ -897,7 +883,6 @@
         }
 
         notify('Перевіряю підключення...', 'default');
-
         verifyToken(true).catch(function () {});
     }
 
@@ -933,7 +918,7 @@
     }
 
     // --------------------------------------------------
-    // SETTINGS
+    // SETTINGS UI 1.2.4
     // --------------------------------------------------
 
     function registerSettings() {
@@ -945,6 +930,18 @@
             icon: '<svg viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="2"><path d="M20 7v5h-5"/><path d="M4 17v-5h5"/><path d="M5.6 9A7 7 0 0 1 18 6l2 6"/><path d="M18.4 15A7 7 0 0 1 6 18l-2-6"/></svg>'
         });
 
+        // Загальні налаштування
+        Lampa.SettingsApi.addParam({
+            component: COMPONENT,
+            param: {
+                name: 'lampa_sync_section_general',
+                type: 'title'
+            },
+            field: {
+                name: 'ЗАГАЛЬНІ НАЛАШТУВАННЯ'
+            }
+        });
+
         Lampa.SettingsApi.addParam({
             component: COMPONENT,
             param: {
@@ -954,7 +951,7 @@
             },
             field: {
                 name: 'Увімкнути синхронізацію',
-                description: 'Автоматична синхронізація перегляду'
+                description: 'Дозволити збереження та відновлення прогресу перегляду'
             }
         });
 
@@ -967,10 +964,22 @@
             },
             field: {
                 name: 'Автоматичне оновлення з інших пристроїв',
-                description: 'Перевіряти новий прогрес кожні 2 хвилини. Вимкнення зупиняє періодичні GET-запити.'
+                description: 'Перевіряти новий прогрес кожні 2 хвилини'
             },
             onChange: function () {
                 setTimeout(updateAutomaticRefresh, 200);
+            }
+        });
+
+        // Обліковий запис
+        Lampa.SettingsApi.addParam({
+            component: COMPONENT,
+            param: {
+                name: 'lampa_sync_section_account',
+                type: 'title'
+            },
+            field: {
+                name: 'ОБЛІКОВИЙ ЗАПИС'
             }
         });
 
@@ -985,7 +994,7 @@
             },
             field: {
                 name: 'Спільний токен доступу',
-                description: 'Однаковий токен на всіх пристроях'
+                description: 'Використовуй однаковий токен на всіх своїх пристроях'
             },
             onChange: function () {
                 setTimeout(function () {
@@ -994,19 +1003,31 @@
             }
         });
 
+        // Дії
         Lampa.SettingsApi.addParam({
             component: COMPONENT,
             param: {
                 name: CHECK_KEY,
-                type: 'trigger',
-                default: false
+                type: 'button'
             },
             field: {
                 name: 'Перевірити підключення',
-                description: 'Перевіряє токен і завантажує історію'
+                description: 'Перевірити токен і завантажити історію перегляду'
             },
             onChange: function () {
-                setTimeout(checkConnection, 200);
+                setTimeout(checkConnection, 100);
+            }
+        });
+
+        // Діагностика
+        Lampa.SettingsApi.addParam({
+            component: COMPONENT,
+            param: {
+                name: 'lampa_sync_section_diagnostics',
+                type: 'title'
+            },
+            field: {
+                name: 'ДІАГНОСТИКА'
             }
         });
 
@@ -1014,15 +1035,14 @@
             component: COMPONENT,
             param: {
                 name: DIAGNOSTIC_KEY,
-                type: 'trigger',
-                default: false
+                type: 'button'
             },
             field: {
                 name: 'Скопіювати діагностику',
-                description: 'Копіює помилки та результати перевірок'
+                description: 'Скопіювати технічний звіт для пошуку та виправлення помилок'
             },
             onChange: function () {
-                setTimeout(copyDiagnostic, 200);
+                setTimeout(copyDiagnostic, 100);
             }
         });
     }
@@ -1113,7 +1133,6 @@
         }
 
         var localChangeTime = Date.now();
-
         localChanges[movieId] = localChangeTime;
 
         var payload = {
@@ -1149,7 +1168,6 @@
         if (!item || !item.movie_id) return false;
 
         var parsed = parseMovieId(item.movie_id);
-
         if (!parsed.card) return false;
 
         var time = Number(item.time) || 0;
@@ -1159,10 +1177,7 @@
 
         var isTv = getMovieType(parsed.card) === 'tv';
 
-        if (
-            isTv &&
-            (!parsed.season || !parsed.episode)
-        ) {
+        if (isTv && (!parsed.season || !parsed.episode)) {
             return false;
         }
 
@@ -1184,10 +1199,7 @@
                 Date.now() - localChangeTime <
                 LOCAL_PROTECTION_TIME
             ) {
-                if (
-                    remoteUpdated <
-                    localChangeTime - 1500
-                ) {
+                if (remoteUpdated < localChangeTime - 1500) {
                     return false;
                 }
 
@@ -1197,14 +1209,9 @@
             }
         }
 
-        var localSignature = [
-            time,
-            duration
-        ].join('_');
+        var localSignature = [time, duration].join('_');
 
-        if (
-            lastLocalSaved[movieId] === localSignature
-        ) {
+        if (lastLocalSaved[movieId] === localSignature) {
             lastRemoteState[movieId] = [
                 time,
                 duration,
@@ -1220,9 +1227,7 @@
             remoteUpdated
         ].join('_');
 
-        if (
-            lastRemoteState[movieId] === remoteSignature
-        ) {
+        if (lastRemoteState[movieId] === remoteSignature) {
             return false;
         }
 
@@ -1240,17 +1245,13 @@
 
         var params = {
             hash: hash,
-
             percent: Math.min(
                 100,
                 Math.round(time / duration * 100)
             ),
-
             time: time,
             duration: duration,
-
             updated: remoteUpdated,
-
             card: parsed.card,
             received: true
         };
@@ -1325,9 +1326,7 @@
             return Promise.resolve(false);
         }
 
-        if (historyLoading) {
-            return historyLoading;
-        }
+        if (historyLoading) return historyLoading;
 
         if (saveRunning || hasQueuedSaves()) {
             writeDiagnostic('HISTORY LOAD WAITING FOR SAVES', {
@@ -1367,7 +1366,6 @@
         )
             .then(function (data) {
                 var history = data.history || [];
-
                 var restored = 0;
                 var skipped = 0;
 
@@ -1446,7 +1444,6 @@
             });
 
         historyLoading = thisHistoryRequest;
-
         return historyLoading;
     }
 
@@ -1471,9 +1468,7 @@
     function runScheduledHistorySync() {
         syncTimer = null;
 
-        if (!initialized || !autoRefreshEnabled()) {
-            return;
-        }
+        if (!initialized || !autoRefreshEnabled()) return;
 
         if (!enabled() || !getToken()) {
             scheduleHistorySync(60000);
@@ -1487,9 +1482,7 @@
         });
 
         loadRemoteHistory().then(function (success) {
-            if (!autoRefreshEnabled()) {
-                return;
-            }
+            if (!autoRefreshEnabled()) return;
 
             if (success) {
                 retryCount = 0;
@@ -1500,7 +1493,11 @@
 
                 scheduleHistorySync(SYNC_INTERVAL);
             } else {
-                if (historyAbortForSave || hasQueuedSaves() || saveRunning) {
+                if (
+                    historyAbortForSave ||
+                    hasQueuedSaves() ||
+                    saveRunning
+                ) {
                     writeDiagnostic('AUTOMATIC SYNC DEFERRED', {
                         reason: 'save_has_priority',
                         queue_size: Object.keys(saveQueue).length
@@ -1570,7 +1567,6 @@
         }
 
         initialized = true;
-
         registerSettings();
 
         writeDiagnostic('PLUGIN INITIALIZED', {
@@ -1616,8 +1612,8 @@
             '[Lampa Sync] Plugin ' + VERSION + ' initialized'
         );
 
-        // Початкове завантаження історії залишається
-        // незалежним від перемикача автоматичного оновлення.
+        // Початкове завантаження історії не залежить
+        // від перемикача автоматичного оновлення.
         if (getToken()) {
             loadRemoteHistory();
         }

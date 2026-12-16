@@ -1,6 +1,5 @@
-
 /**
- * Lampa Sync 1.2.4
+ * Lampa Sync 1.2.5
  * Premium Settings UI
  * Shared Token Synchronization
  * Just+ Player / VIY / Android Lampa Timeline
@@ -11,14 +10,16 @@
  * Priority Save Queue
  * Abort History GET When Local Progress Changes
  * Automatic Save Retry
+ * Improved GET Timeout and Request Control
+ * Duplicate Connection Check Protection
  * Network Retry and Diagnostics
  * Cloudflare Workers + D1
  */
 (function () {
     'use strict';
 
-    if (window.lampa_sync_plugin_124) return;
-    window.lampa_sync_plugin_124 = true;
+    if (window.lampa_sync_plugin_125) return;
+    window.lampa_sync_plugin_125 = true;
 
     var API = 'https://lampa-sync-api.unclezhenya24.workers.dev';
     var COMPONENT = 'lampa_sync';
@@ -31,7 +32,7 @@
     var DIAGNOSTIC_DATA_KEY = 'lampa_sync_diagnostic_data';
     var CHECK_KEY = 'lampa_sync_check_connection';
 
-    var VERSION = '1.2.4';
+    var VERSION = '1.2.5';
 
     var SYNC_INTERVAL = 120000;
     var RETRY_MIN = 30000;
@@ -41,7 +42,7 @@
     var SAVE_RETRY_MIN = 10000;
     var SAVE_RETRY_MAX = 180000;
 
-    var GET_TIMEOUT = 20000;
+    var GET_TIMEOUT = 25000;
     var POST_TIMEOUT = 30000;
 
     var remoteHashes = {};
@@ -65,6 +66,10 @@
     var historyLoading = null;
     var historyController = null;
     var historyAbortForSave = false;
+    var historyLastOutcome = '';
+    var historyNotifyOnComplete = false;
+
+    var connectionCheckPromise = null;
 
     var syncTimer = null;
     var retryCount = 0;
@@ -250,20 +255,54 @@
     // HTTP REQUEST
     // --------------------------------------------------
 
-    function fetchJson(url, options, timeout, controller) {
-        timeout = timeout || 20000;
+    function fetchJson(url, options, timeout, externalController) {
+        timeout = timeout || GET_TIMEOUT;
+        options = options || {};
 
         return new Promise(function (resolve, reject) {
             var finished = false;
+            var timer = null;
+            var controller = externalController || null;
+            var ownController = false;
+
+            if (
+                !controller &&
+                typeof AbortController !== 'undefined'
+            ) {
+                try {
+                    controller = new AbortController();
+                    ownController = true;
+                } catch (e) {
+                    controller = null;
+                }
+            }
 
             if (controller && controller.signal) {
                 options.signal = controller.signal;
             }
 
-            var timer = setTimeout(function () {
+            function finishError(error) {
                 if (finished) return;
 
                 finished = true;
+
+                if (timer) {
+                    clearTimeout(timer);
+                    timer = null;
+                }
+
+                reject(error);
+            }
+
+            timer = setTimeout(function () {
+                if (finished) return;
+
+                var error = new Error(
+                    'Час очікування відповіді сервера вичерпано'
+                );
+
+                error.name = 'TimeoutError';
+                error.isTimeout = true;
 
                 if (controller) {
                     try {
@@ -271,9 +310,7 @@
                     } catch (e) {}
                 }
 
-                reject(new Error(
-                    'Час очікування відповіді сервера вичерпано'
-                ));
+                finishError(error);
             }, timeout);
 
             fetch(url, options)
@@ -311,15 +348,18 @@
                     if (finished) return;
 
                     finished = true;
-                    clearTimeout(timer);
+
+                    if (timer) {
+                        clearTimeout(timer);
+                        timer = null;
+                    }
+
                     resolve(result);
                 })
                 .catch(function (error) {
                     if (finished) return;
 
-                    finished = true;
-                    clearTimeout(timer);
-                    reject(error);
+                    finishError(error);
                 });
         });
     }
@@ -371,7 +411,10 @@
                 writeDiagnostic('HTTP ERROR', {
                     path: path,
                     method: method,
-                    error: error.message
+                    error: error.message,
+                    error_name: error.name || '',
+                    timeout: !!error.isTimeout,
+                    aborted: error.name === 'AbortError'
                 });
 
                 throw error;
@@ -802,6 +845,14 @@
     // --------------------------------------------------
 
     function verifyToken(showMessage) {
+        if (connectionCheckPromise) {
+            writeDiagnostic('CONNECTION CHECK ALREADY RUNNING', {
+                action: 'reuse_existing_check'
+            });
+
+            return connectionCheckPromise;
+        }
+
         if (!getToken()) {
             writeDiagnostic('AUTH ERROR', {
                 error: 'Токен не введено'
@@ -824,7 +875,7 @@
             token_present: true
         });
 
-        return request('/api/me', 'GET')
+        var checkPromise = request('/api/me', 'GET')
             .then(function (data) {
                 writeDiagnostic('AUTH SUCCESS', {
                     user_id: data.user_id || null,
@@ -838,7 +889,7 @@
                     'success'
                 );
 
-                return loadRemoteHistory().then(function () {
+                return loadRemoteHistory(true).then(function () {
                     return data;
                 });
             })
@@ -857,6 +908,19 @@
 
                 throw error;
             });
+
+        connectionCheckPromise = checkPromise.then(
+            function (result) {
+                connectionCheckPromise = null;
+                return result;
+            },
+            function (error) {
+                connectionCheckPromise = null;
+                throw error;
+            }
+        );
+
+        return connectionCheckPromise;
     }
 
     function checkConnection() {
@@ -878,6 +942,14 @@
             notify(
                 'Спочатку введи спільний токен',
                 'error'
+            );
+            return;
+        }
+
+        if (connectionCheckPromise) {
+            notify(
+                'Перевірка підключення вже виконується',
+                'default'
             );
             return;
         }
@@ -918,7 +990,7 @@
     }
 
     // --------------------------------------------------
-    // SETTINGS UI 1.2.4
+    // SETTINGS UI
     // --------------------------------------------------
 
     function registerSettings() {
@@ -1306,8 +1378,14 @@
     // REMOTE HISTORY LOAD
     // --------------------------------------------------
 
-    function loadRemoteHistory() {
+    function loadRemoteHistory(showResult) {
+        if (showResult) {
+            historyNotifyOnComplete = true;
+        }
+
         if (!enabled() || !getToken()) {
+            historyLastOutcome = 'disabled';
+
             writeDiagnostic('HISTORY NOT STARTED', {
                 enabled: enabled(),
                 token_present: !!getToken()
@@ -1322,13 +1400,23 @@
             !Lampa.Utils ||
             !Lampa.Utils.hash
         ) {
+            historyLastOutcome = 'unavailable';
+
             writeDiagnostic('TIMELINE API UNAVAILABLE', {});
             return Promise.resolve(false);
         }
 
-        if (historyLoading) return historyLoading;
+        if (historyLoading) {
+            writeDiagnostic('HISTORY LOAD ALREADY RUNNING', {
+                action: 'reuse_existing_request'
+            });
+
+            return historyLoading;
+        }
 
         if (saveRunning || hasQueuedSaves()) {
+            historyLastOutcome = 'deferred';
+
             writeDiagnostic('HISTORY LOAD WAITING FOR SAVES', {
                 save_running: saveRunning,
                 queue_size: Object.keys(saveQueue).length
@@ -1349,11 +1437,13 @@
 
         historyController = controller;
         historyAbortForSave = false;
+        historyLastOutcome = 'loading';
 
         writeDiagnostic('HISTORY LOAD START', {
             endpoint: '/api/history',
-            reason: 'automatic_or_manual',
-            abort_supported: !!controller
+            reason: showResult ? 'manual' : 'automatic_or_startup',
+            abort_supported: !!controller,
+            timeout_ms: GET_TIMEOUT
         });
 
         var thisHistoryRequest;
@@ -1383,6 +1473,8 @@
                     skipped: skipped
                 };
 
+                historyLastOutcome = 'success';
+
                 writeDiagnostic('HISTORY LOAD SUCCESS', result);
 
                 console.log(
@@ -1396,12 +1488,23 @@
                         ' із ' + history.length,
                         'success'
                     );
+                } else if (historyNotifyOnComplete) {
+                    notify(
+                        history.length
+                            ? 'Історія перевірена. Нового прогресу немає.'
+                            : 'Історія перегляду поки порожня.',
+                        'success'
+                    );
                 }
+
+                historyNotifyOnComplete = false;
 
                 return true;
             })
             .catch(function (error) {
                 if (historyAbortForSave) {
+                    historyLastOutcome = 'preempted';
+
                     writeDiagnostic('HISTORY LOAD PREEMPTED', {
                         reason: 'local_save_priority',
                         error: error.message
@@ -1410,9 +1513,24 @@
                     return false;
                 }
 
+                if (error.name === 'AbortError') {
+                    historyLastOutcome = 'aborted';
+
+                    writeDiagnostic('HISTORY LOAD ABORTED', {
+                        reason: 'request_aborted',
+                        error: error.message
+                    });
+
+                    return false;
+                }
+
+                historyLastOutcome = 'failure';
+
                 writeDiagnostic('HISTORY LOAD FAILURE', {
                     endpoint: '/api/history',
-                    error: error.message
+                    error: error.message,
+                    error_name: error.name || '',
+                    timeout: !!error.isTimeout
                 });
 
                 console.warn(
@@ -1426,6 +1544,8 @@
                     'error',
                     10000
                 );
+
+                historyNotifyOnComplete = false;
 
                 return false;
             })
@@ -1475,6 +1595,25 @@
             return;
         }
 
+        if (connectionCheckPromise) {
+            writeDiagnostic('AUTOMATIC SYNC DEFERRED', {
+                reason: 'manual_connection_check_running'
+            });
+
+            scheduleHistorySync(15000);
+            return;
+        }
+
+        if (saveRunning || hasQueuedSaves()) {
+            writeDiagnostic('AUTOMATIC SYNC DEFERRED', {
+                reason: 'save_has_priority',
+                queue_size: Object.keys(saveQueue).length
+            });
+
+            scheduleHistorySync(SYNC_INTERVAL);
+            return;
+        }
+
         writeDiagnostic('AUTOMATIC SYNC START', {
             interval: SYNC_INTERVAL,
             retry_count: retryCount,
@@ -1492,38 +1631,40 @@
                 });
 
                 scheduleHistorySync(SYNC_INTERVAL);
-            } else {
-                if (
-                    historyAbortForSave ||
-                    hasQueuedSaves() ||
-                    saveRunning
-                ) {
-                    writeDiagnostic('AUTOMATIC SYNC DEFERRED', {
-                        reason: 'save_has_priority',
-                        queue_size: Object.keys(saveQueue).length
-                    });
+                return;
+            }
 
-                    scheduleHistorySync(SYNC_INTERVAL);
-                    return;
-                }
-
-                retryCount++;
-
-                var retryDelay = Math.min(
-                    RETRY_MAX,
-                    RETRY_MIN * Math.pow(
-                        2,
-                        Math.min(retryCount - 1, 4)
-                    )
-                );
-
-                writeDiagnostic('AUTOMATIC SYNC RETRY', {
-                    retry_count: retryCount,
-                    next_retry_ms: retryDelay
+            if (
+                historyLastOutcome === 'preempted' ||
+                historyLastOutcome === 'deferred' ||
+                historyLastOutcome === 'aborted'
+            ) {
+                writeDiagnostic('AUTOMATIC SYNC DEFERRED', {
+                    reason: historyLastOutcome,
+                    next_check_ms: SYNC_INTERVAL
                 });
 
-                scheduleHistorySync(retryDelay);
+                scheduleHistorySync(SYNC_INTERVAL);
+                return;
             }
+
+            retryCount++;
+
+            var retryDelay = Math.min(
+                RETRY_MAX,
+                RETRY_MIN * Math.pow(
+                    2,
+                    Math.min(retryCount - 1, 4)
+                )
+            );
+
+            writeDiagnostic('AUTOMATIC SYNC RETRY', {
+                retry_count: retryCount,
+                next_retry_ms: retryDelay,
+                outcome: historyLastOutcome
+            });
+
+            scheduleHistorySync(retryDelay);
         });
     }
 
@@ -1582,7 +1723,9 @@
             automatic_refresh_enabled: autoRefreshEnabled(),
             priority_save_queue_enabled: true,
             abort_history_for_save: true,
-            save_retry_enabled: true
+            save_retry_enabled: true,
+            improved_get_timeout: GET_TIMEOUT,
+            duplicate_connection_check_protection: true
         });
 
         Lampa.Timeline.listener.follow(

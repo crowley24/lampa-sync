@@ -1,3 +1,4 @@
+
 /**
  * Lampa Sync 1.2.5
  * Premium Settings UI
@@ -9,6 +10,7 @@
  * Newer Progress Protection
  * Priority Save Queue
  * Abort History GET When Local Progress Changes
+ * Immediate Save On Player Close
  * Automatic Save Retry
  * Improved GET Timeout and Request Control
  * Duplicate Connection Check Protection
@@ -59,6 +61,9 @@
     var saveRetryTimer = null;
     var saveDrainTimer = null;
     var saveRetryCount = 0;
+
+    // Пріоритетне збереження після закриття плеєра
+    var immediateSaveRequested = false;
 
     var initialized = false;
     var diagnosticText = '';
@@ -601,6 +606,11 @@
     function scheduleSaveDrain(delay) {
         if (saveDrainTimer) {
             clearTimeout(saveDrainTimer);
+            saveDrainTimer = null;
+        }
+
+        if (immediateSaveRequested) {
+            delay = 0;
         }
 
         saveDrainTimer = setTimeout(function () {
@@ -667,6 +677,43 @@
     }
 
     // --------------------------------------------------
+    // IMMEDIATE SAVE AFTER PLAYER CLOSE
+    // --------------------------------------------------
+
+    function flushSaveQueueImmediately() {
+        if (!enabled() || !getToken()) return;
+
+        immediateSaveRequested = true;
+
+        writeDiagnostic('PLAYER CLOSED — IMMEDIATE SAVE', {
+            queued: Object.keys(saveQueue).length,
+            save_running: saveRunning,
+            history_loading: !!historyLoading
+        });
+
+        if (historyLoading) {
+            interruptHistoryForSave('player_close');
+
+            if (historyController) {
+                try {
+                    historyController.abort();
+                } catch (e) {}
+            }
+
+            return;
+        }
+
+        if (saveRunning) return;
+
+        if (saveDrainTimer) {
+            clearTimeout(saveDrainTimer);
+            saveDrainTimer = null;
+        }
+
+        drainSaveQueue();
+    }
+
+    // --------------------------------------------------
     // SAVE QUEUE
     // --------------------------------------------------
 
@@ -702,7 +749,9 @@
         }
 
         if (!saveRetryTimer && !saveRunning) {
-            scheduleSaveDrain(100);
+            scheduleSaveDrain(
+                immediateSaveRequested ? 0 : 100
+            );
         }
     }
 
@@ -723,7 +772,10 @@
         if (saveRetryTimer) return;
 
         var ids = Object.keys(saveQueue);
-        if (!ids.length) return;
+        if (!ids.length) {
+            immediateSaveRequested = false;
+            return;
+        }
 
         var movieId = ids[0];
         var item = saveQueue[movieId];
@@ -741,7 +793,8 @@
             movie_id: movieId,
             time: item.payload.time,
             duration: item.payload.duration,
-            attempt: (item.attempts || 0) + 1
+            attempt: (item.attempts || 0) + 1,
+            immediate: immediateSaveRequested
         });
 
         request('/api/history', 'POST', item.payload)
@@ -776,7 +829,8 @@
                     movie_id: movieId,
                     time: item.payload.time,
                     duration: item.payload.duration,
-                    remaining_queue: Object.keys(saveQueue).length
+                    remaining_queue: Object.keys(saveQueue).length,
+                    immediate: immediateSaveRequested
                 });
 
                 console.log(
@@ -792,7 +846,11 @@
                 );
 
                 if (hasQueuedSaves()) {
-                    scheduleSaveDrain(100);
+                    scheduleSaveDrain(
+                        immediateSaveRequested ? 0 : 100
+                    );
+                } else {
+                    immediateSaveRequested = false;
                 }
             })
             .catch(function (error) {
@@ -1557,7 +1615,9 @@
                 }
 
                 if (hasQueuedSaves()) {
-                    scheduleSaveDrain(0);
+                    scheduleSaveDrain(
+                        immediateSaveRequested ? 0 : 0
+                    );
                 }
 
                 return result;
@@ -1723,6 +1783,7 @@
             automatic_refresh_enabled: autoRefreshEnabled(),
             priority_save_queue_enabled: true,
             abort_history_for_save: true,
+            immediate_save_on_player_close: true,
             save_retry_enabled: true,
             improved_get_timeout: GET_TIMEOUT,
             duplicate_connection_check_protection: true
@@ -1732,6 +1793,22 @@
             'update',
             saveTimeline
         );
+
+        // Миттєве відправлення прогресу після закриття плеєра
+        if (
+            Lampa.Player &&
+            Lampa.Player.listener &&
+            Lampa.Player.listener.follow
+        ) {
+            Lampa.Player.listener.follow(
+                'close',
+                function () {
+                    setTimeout(function () {
+                        flushSaveQueueImmediately();
+                    }, 0);
+                }
+            );
+        }
 
         if (
             Lampa.Listener &&

@@ -1,5 +1,6 @@
+
 /**
- * Lampa Sync 1.2.5
+ * Lampa Sync 1.2.6
  * Premium Settings UI
  * Shared Token Synchronization
  * Just+ Player / VIY / Android Lampa Timeline
@@ -12,14 +13,16 @@
  * Automatic Save Retry
  * Improved GET Timeout and Request Control
  * Duplicate Connection Check Protection
+ * Continue Watching Row for Lampa 3.0
+ * TMDB Posters and Native Timeline Progress
  * Network Retry and Diagnostics
  * Cloudflare Workers + D1
  */
 (function () {
     'use strict';
 
-    if (window.lampa_sync_plugin_125) return;
-    window.lampa_sync_plugin_125 = true;
+    if (window.lampa_sync_plugin_126) return;
+    window.lampa_sync_plugin_126 = true;
 
     var API = 'https://lampa-sync-api.unclezhenya24.workers.dev';
     var COMPONENT = 'lampa_sync';
@@ -32,7 +35,7 @@
     var DIAGNOSTIC_DATA_KEY = 'lampa_sync_diagnostic_data';
     var CHECK_KEY = 'lampa_sync_check_connection';
 
-    var VERSION = '1.2.5';
+    var VERSION = '1.2.6';
 
     var SYNC_INTERVAL = 120000;
     var RETRY_MIN = 30000;
@@ -73,6 +76,374 @@
 
     var syncTimer = null;
     var retryCount = 0;
+
+    // --------------------------------------------------
+    // CONTINUE WATCHING ROW
+    // --------------------------------------------------
+
+    var CONTINUE_ROW_NAME = 'lampa_sync_continue_watching';
+    var CONTINUE_ROW_TITLE = 'Продовжити перегляд';
+
+    var remoteHistoryCache = [];
+    var tmdbCardCache = {};
+    var continueRowRegistered = false;
+    var continueRowLoading = false;
+    var continueRowRefreshTimer = null;
+
+    function isLampa3() {
+        return !!(
+            Lampa.Manifest &&
+            Number(Lampa.Manifest.app_digital) >= 300
+        );
+    }
+
+    function parseTmdbId(cardId) {
+        var value = String(cardId || '');
+        var type = getMovieType(value);
+
+        var match = value.match(
+            /(?:^|_)(?:movie|tv)_(\d+)$/
+        );
+
+        if (!match) {
+            match = value.match(/(\d+)$/);
+        }
+
+        if (!match) return null;
+
+        return {
+            id: Number(match[1]),
+            type: type
+        };
+    }
+
+    function getContinueHistory() {
+        var history = remoteHistoryCache.slice();
+
+        history.sort(function (a, b) {
+            return Number(b.updated_at || 0) -
+                Number(a.updated_at || 0);
+        });
+
+        var result = [];
+        var seen = {};
+
+        history.forEach(function (item) {
+            if (!item || !item.movie_id) return;
+
+            var parsed = parseMovieId(item.movie_id);
+            if (!parsed.card) return;
+
+            var time = Number(item.time) || 0;
+            var duration = Number(item.duration) || 0;
+
+            if (duration <= 0 || time <= 0) return;
+
+            var percent = time / duration * 100;
+
+            // Не показуємо повністю переглянуті позиції.
+            if (percent >= 95) return;
+
+            // Для серіалу залишаємо тільки останню серію.
+            var uniqueId = parsed.card;
+
+            if (seen[uniqueId]) return;
+
+            seen[uniqueId] = true;
+
+            result.push({
+                item: item,
+                parsed: parsed
+            });
+        });
+
+        return result.slice(0, 20);
+    }
+
+    function getTmdbCard(entry, callback) {
+        var parsed = entry.parsed;
+        var tmdb = parseTmdbId(parsed.card);
+
+        if (!tmdb || !tmdb.id) {
+            callback(null);
+            return;
+        }
+
+        var cacheKey = tmdb.type + '_' + tmdb.id;
+
+        if (tmdbCardCache[cacheKey]) {
+            callback(tmdbCardCache[cacheKey]);
+            return;
+        }
+
+        if (
+            !Lampa.Api ||
+            !Lampa.Api.sources ||
+            !Lampa.Api.sources.tmdb ||
+            typeof Lampa.Api.sources.tmdb.get !== 'function'
+        ) {
+            callback(null);
+            return;
+        }
+
+        var method = tmdb.type + '/' + tmdb.id;
+        var completed = false;
+
+        function finish(card) {
+            if (completed) return;
+            completed = true;
+
+            if (card && card.id) {
+                card.source = 'tmdb';
+                card.url = method;
+
+                tmdbCardCache[cacheKey] = card;
+                callback(card);
+            } else {
+                callback(null);
+            }
+        }
+
+        try {
+            Lampa.Api.sources.tmdb.get(
+                method,
+                {},
+                function (card) {
+                    finish(card);
+                },
+                function () {
+                    finish(null);
+                }
+            );
+        } catch (error) {
+            console.warn(
+                '[Lampa Sync] TMDB card error:',
+                error
+            );
+
+            finish(null);
+        }
+
+        // Захист від завислого TMDB-запиту.
+        setTimeout(function () {
+            if (!completed) finish(null);
+        }, 12000);
+    }
+
+    function refreshContinueRow() {
+        if (!isLampa3()) return;
+
+        if (continueRowRefreshTimer) {
+            clearTimeout(continueRowRefreshTimer);
+        }
+
+        continueRowRefreshTimer = setTimeout(function () {
+            continueRowRefreshTimer = null;
+
+            try {
+                var active = Lampa.Activity.active();
+
+                if (
+                    active &&
+                    active.component === 'main' &&
+                    Lampa.Activity.refresh
+                ) {
+                    Lampa.Activity.refresh();
+                }
+            } catch (e) {}
+        }, 500);
+    }
+
+    function updateContinueHistory(history) {
+        if (!Array.isArray(history)) return;
+
+        var previous = JSON.stringify(
+            remoteHistoryCache.map(function (item) {
+                return [
+                    item.movie_id,
+                    item.time,
+                    item.duration,
+                    item.updated_at
+                ].join(':');
+            })
+        );
+
+        remoteHistoryCache = history.slice();
+
+        var current = JSON.stringify(
+            remoteHistoryCache.map(function (item) {
+                return [
+                    item.movie_id,
+                    item.time,
+                    item.duration,
+                    item.updated_at
+                ].join(':');
+            })
+        );
+
+        if (previous !== current) {
+            refreshContinueRow();
+        }
+    }
+
+    function updateContinueItem(payload) {
+        if (!payload || !payload.movie_id) return;
+
+        var updated = false;
+
+        for (var i = 0; i < remoteHistoryCache.length; i++) {
+            if (
+                remoteHistoryCache[i].movie_id ===
+                payload.movie_id
+            ) {
+                remoteHistoryCache[i].time = payload.time;
+                remoteHistoryCache[i].duration = payload.duration;
+                remoteHistoryCache[i].title = payload.title;
+                remoteHistoryCache[i].movie_type = payload.movie_type;
+                remoteHistoryCache[i].updated_at =
+                    Math.floor(Date.now() / 1000);
+
+                updated = true;
+                break;
+            }
+        }
+
+        if (!updated) {
+            remoteHistoryCache.push({
+                movie_id: payload.movie_id,
+                movie_type: payload.movie_type,
+                title: payload.title,
+                time: payload.time,
+                duration: payload.duration,
+                updated_at: Math.floor(Date.now() / 1000)
+            });
+        }
+
+        refreshContinueRow();
+    }
+
+    function loadContinueRowCards(callback) {
+        if (continueRowLoading) return;
+
+        var history = getContinueHistory();
+
+        if (!history.length) {
+            callback([]);
+            return;
+        }
+
+        continueRowLoading = true;
+
+        var results = [];
+        var pending = history.length;
+        var finished = false;
+
+        function completeOne(card) {
+            if (card) results.push(card);
+
+            pending--;
+
+            if (pending <= 0 && !finished) {
+                finished = true;
+                continueRowLoading = false;
+
+                // Зберігаємо порядок за датою останнього перегляду.
+                results.sort(function (a, b) {
+                    return Number(b._sync_updated || 0) -
+                        Number(a._sync_updated || 0);
+                });
+
+                callback(results);
+            }
+        }
+
+        history.forEach(function (entry) {
+            getTmdbCard(entry, function (card) {
+                if (!card) {
+                    completeOne(null);
+                    return;
+                }
+
+                var item = entry.item;
+
+                card._sync_updated = Number(item.updated_at || 0);
+                card._sync_movie_id = item.movie_id;
+                card._sync_time = Number(item.time) || 0;
+                card._sync_duration = Number(item.duration) || 0;
+
+                // Джерело потрібне для штатного відкриття картки Lampa.
+                card.source = 'tmdb';
+
+                completeOne(card);
+            });
+        });
+
+        setTimeout(function () {
+            if (finished) return;
+
+            finished = true;
+            continueRowLoading = false;
+
+            results.sort(function (a, b) {
+                return Number(b._sync_updated || 0) -
+                    Number(a._sync_updated || 0);
+            });
+
+            callback(results);
+        }, 15000);
+    }
+
+    function registerContinueRow() {
+        if (continueRowRegistered) return;
+        if (!isLampa3()) return;
+
+        if (
+            !Lampa.ContentRows ||
+            typeof Lampa.ContentRows.add !== 'function'
+        ) {
+            writeDiagnostic('CONTINUE ROW UNAVAILABLE', {
+                reason: 'ContentRows API unavailable'
+            });
+
+            return;
+        }
+
+        var row = {
+            name: CONTINUE_ROW_NAME,
+            title: CONTINUE_ROW_TITLE,
+            index: 1,
+            screen: ['main'],
+
+            call: function () {
+                return function (call) {
+                    loadContinueRowCards(function (results) {
+                        if (!results.length) return;
+
+                        call({
+                            title: CONTINUE_ROW_TITLE,
+                            results: results,
+                            source: 'tmdb'
+                        });
+                    });
+                };
+            }
+        };
+
+        try {
+            Lampa.ContentRows.add(row);
+            continueRowRegistered = true;
+
+            writeDiagnostic('CONTINUE ROW REGISTERED', {
+                row: CONTINUE_ROW_NAME,
+                screen: 'main',
+                index: 1
+            });
+        } catch (error) {
+            writeDiagnostic('CONTINUE ROW REGISTRATION FAILURE', {
+                error: error.message
+            });
+        }
+    }
 
     // --------------------------------------------------
     // NOTIFICATIONS
@@ -263,7 +634,6 @@
             var finished = false;
             var timer = null;
             var controller = externalController || null;
-            var ownController = false;
 
             if (
                 !controller &&
@@ -271,7 +641,6 @@
             ) {
                 try {
                     controller = new AbortController();
-                    ownController = true;
                 } catch (e) {
                     controller = null;
                 }
@@ -772,6 +1141,9 @@
 
                 saveRetryCount = 0;
 
+                // Оновлюємо рядок після успішного локального збереження.
+                updateContinueItem(item.payload);
+
                 writeDiagnostic('TIMELINE SAVE SUCCESS', {
                     movie_id: movieId,
                     time: item.payload.time,
@@ -1002,7 +1374,6 @@
             icon: '<svg viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="2"><path d="M20 7v5h-5"/><path d="M4 17v-5h5"/><path d="M5.6 9A7 7 0 0 1 18 6l2 6"/><path d="M18.4 15A7 7 0 0 1 6 18l-2-6"/></svg>'
         });
 
-        // Загальні налаштування
         Lampa.SettingsApi.addParam({
             component: COMPONENT,
             param: {
@@ -1043,7 +1414,6 @@
             }
         });
 
-        // Обліковий запис
         Lampa.SettingsApi.addParam({
             component: COMPONENT,
             param: {
@@ -1075,7 +1445,6 @@
             }
         });
 
-        // Дії
         Lampa.SettingsApi.addParam({
             component: COMPONENT,
             param: {
@@ -1091,7 +1460,6 @@
             }
         });
 
-        // Діагностика
         Lampa.SettingsApi.addParam({
             component: COMPONENT,
             param: {
@@ -1456,6 +1824,10 @@
         )
             .then(function (data) {
                 var history = data.history || [];
+
+                // Кешуємо історію для рядка головного екрана.
+                updateContinueHistory(history);
+
                 var restored = 0;
                 var skipped = 0;
 
@@ -1708,7 +2080,11 @@
         }
 
         initialized = true;
+
         registerSettings();
+
+        // Рядок додається лише в Lampa 3.0 і вище.
+        registerContinueRow();
 
         writeDiagnostic('PLUGIN INITIALIZED', {
             version: VERSION,
@@ -1725,7 +2101,8 @@
             abort_history_for_save: true,
             save_retry_enabled: true,
             improved_get_timeout: GET_TIMEOUT,
-            duplicate_connection_check_protection: true
+            duplicate_connection_check_protection: true,
+            continue_row_enabled: continueRowRegistered
         });
 
         Lampa.Timeline.listener.follow(

@@ -1,17 +1,17 @@
 
 /**
- * Lampa Sync 1.1.5
- * External Player Timeline Synchronization
- * Just+ Player / Android Lampa Timeline
+ * Lampa Sync 1.1.7
+ * Shared Token Synchronization
+ * Just+ Player / VIY / Android Lampa Timeline
  * Automatic Movie ID Detection
- * Cross-device Pairing
+ * Cross-device Watch History
  * Cloudflare Workers + D1
  */
 (function () {
     'use strict';
 
-    if (window.lampa_sync_plugin_115) return;
-    window.lampa_sync_plugin_115 = true;
+    if (window.lampa_sync_plugin_117) return;
+    window.lampa_sync_plugin_117 = true;
 
     var API = 'https://lampa-sync-api.unclezhenya24.workers.dev';
 
@@ -20,10 +20,6 @@
     var TOKEN_KEY = 'lampa_sync_token';
     var ENABLE_KEY = 'lampa_sync_enabled';
     var DIAGNOSTIC_KEY = 'lampa_sync_copy_diagnostic';
-
-    var PAIR_CODE_KEY = 'lampa_sync_pair_code';
-    var PAIR_CREATE_KEY = 'lampa_sync_create_pair';
-    var PAIR_JOIN_KEY = 'lampa_sync_join_pair';
 
     var remoteHashes = {};
     var lastSaved = {};
@@ -34,13 +30,15 @@
     // NOTIFICATIONS
     // --------------------------------------------------
 
-    function notify(message, style) {
+    function notify(message, style, time) {
         if (window.Lampa && Lampa.Noty) {
             Lampa.Noty.show(message, {
                 style: style || 'default',
-                time: 7000
+                time: time || 7000
             });
         }
+
+        console.log('[Lampa Sync]', message);
     }
 
     // --------------------------------------------------
@@ -58,8 +56,70 @@
     }
 
     // --------------------------------------------------
-    // API REQUEST
+    // HTTP REQUEST
     // --------------------------------------------------
+
+    function fetchJson(url, options, timeout) {
+        timeout = timeout || 20000;
+
+        return new Promise(function (resolve, reject) {
+            var finished = false;
+
+            var timer = setTimeout(function () {
+                if (finished) return;
+
+                finished = true;
+
+                reject(new Error(
+                    'Час очікування відповіді сервера вичерпано'
+                ));
+            }, timeout);
+
+            fetch(url, options)
+                .then(function (response) {
+                    return response.text().then(function (text) {
+                        var data;
+
+                        try {
+                            data = JSON.parse(text);
+                        } catch (e) {
+                            throw new Error(
+                                'Сервер повернув некоректну відповідь. HTTP ' +
+                                response.status
+                            );
+                        }
+
+                        if (!response.ok || data.success === false) {
+                            throw new Error(
+                                'HTTP ' + response.status + ': ' +
+                                (data.error || data.message || 'Помилка сервера')
+                            );
+                        }
+
+                        return {
+                            data: data,
+                            status: response.status
+                        };
+                    });
+                })
+                .then(function (result) {
+                    if (finished) return;
+
+                    finished = true;
+                    clearTimeout(timer);
+
+                    resolve(result);
+                })
+                .catch(function (error) {
+                    if (finished) return;
+
+                    finished = true;
+                    clearTimeout(timer);
+
+                    reject(error);
+                });
+        });
+    }
 
     function request(path, method, body) {
         var token = getToken();
@@ -83,16 +143,12 @@
             options.body = JSON.stringify(body);
         }
 
-        return fetch(API + path, options).then(function (res) {
-            return res.json().then(function (data) {
-                if (!res.ok || data.success === false) {
-                    throw new Error(
-                        data.error || 'Помилка API'
-                    );
-                }
-
-                return data;
-            });
+        return fetchJson(
+            API + path,
+            options,
+            20000
+        ).then(function (result) {
+            return result.data;
         });
     }
 
@@ -179,11 +235,6 @@
                         linkedId += ':e' + episode;
                     }
 
-                    console.log(
-                        '[Lampa Sync] ID detected by Timeline.link:',
-                        linkedId
-                    );
-
                     return linkedId;
                 }
             }
@@ -196,14 +247,7 @@
 
         var type = card.original_name ? 'tv' : 'movie';
 
-        var fallbackId = type + '_' + String(card.id);
-
-        console.log(
-            '[Lampa Sync] ID detected by fallback:',
-            fallbackId
-        );
-
-        return fallbackId;
+        return type + '_' + String(card.id);
     }
 
     function getMovieType(card) {
@@ -266,7 +310,7 @@
         var active = getCurrentCard();
 
         diagnosticText =
-            'LAMPA SYNC 1.1.5 DIAGNOSTICS\n' +
+            'LAMPA SYNC 1.1.7 DIAGNOSTICS\n' +
             '============================\n\n' +
             'ROAD DATA:\n' +
             safeStringify(road) +
@@ -276,10 +320,6 @@
             safeStringify(active) +
             '\n\nFULL EVENT:\n' +
             safeStringify(event);
-
-        console.log(
-            '[Lampa Sync] Diagnostic data prepared'
-        );
     }
 
     function copyDiagnostic() {
@@ -294,14 +334,9 @@
         ) {
             navigator.clipboard.writeText(diagnosticText)
                 .then(function () {
-                    notify(
-                        'Діагностику скопійовано',
-                        'success'
-                    );
+                    notify('Діагностику скопійовано', 'success');
                 })
-                .catch(function () {
-                    copyDiagnosticFallback();
-                });
+                .catch(copyDiagnosticFallback);
         } else {
             copyDiagnosticFallback();
         }
@@ -342,13 +377,18 @@
     // AUTHENTICATION
     // --------------------------------------------------
 
-    function verifyToken() {
+    function verifyToken(showMessage) {
         if (!getToken()) {
-            notify('Введи токен Lampa Sync');
-            return;
+            if (showMessage) {
+                notify('Введи спільний токен Lampa Sync', 'error');
+            }
+
+            return Promise.reject(
+                new Error('Токен не введено')
+            );
         }
 
-        request('/api/me', 'GET')
+        return request('/api/me', 'GET')
             .then(function (data) {
                 notify(
                     'Lampa Sync підключено: ' +
@@ -357,144 +397,21 @@
                 );
 
                 loadRemoteHistory();
-            })
-            .catch(function (error) {
-                notify(
-                    'Помилка авторизації: ' +
-                    error.message,
-                    'error'
-                );
-            });
-    }
-
-    // --------------------------------------------------
-    // DEVICE PAIRING
-    // --------------------------------------------------
-
-    function createPairingCode() {
-        notify('Створюю код сполучення...');
-
-        if (!getToken()) {
-            notify(
-                'Спочатку підключи перший пристрій через токен',
-                'error'
-            );
-            return;
-        }
-
-        request('/api/pairing-code', 'POST', {})
-            .then(function (data) {
-                var code = String(
-                    data.pairing_code || ''
-                );
-
-                if (!/^\d{8}$/.test(code)) {
-                    throw new Error(
-                        'Сервер не повернув правильний код'
-                    );
-                }
-
-                notify(
-                    'КОД СПОЛУЧЕННЯ: ' + code +
-                    '. Дійсний 10 хвилин.',
-                    'success'
-                );
-
-                if (
-                    navigator.clipboard &&
-                    navigator.clipboard.writeText
-                ) {
-                    navigator.clipboard.writeText(code)
-                        .then(function () {
-                            notify(
-                                'Код скопійовано. Введи його на другому пристрої.',
-                                'success'
-                            );
-                        })
-                        .catch(function () {
-                            console.log(
-                                '[Lampa Sync] Pairing code:',
-                                code
-                            );
-                        });
-                }
-
-                console.log(
-                    '[Lampa Sync] Pairing code created'
-                );
-            })
-            .catch(function (error) {
-                notify(
-                    'Помилка створення коду: ' +
-                    error.message,
-                    'error'
-                );
-
-                console.error(
-                    '[Lampa Sync] Pairing error:',
-                    error
-                );
-            });
-    }
-
-    function pairDevice() {
-        var code = String(
-            Lampa.Storage.get(PAIR_CODE_KEY, '') || ''
-        ).trim();
-
-        if (!/^\d{8}$/.test(code)) {
-            notify('Введи правильний 8-значний код');
-            return;
-        }
-
-        notify('Підключаю другий пристрій...');
-
-        fetch(API + '/api/pair', {
-            method: 'POST',
-            headers: {
-                'Content-Type': 'application/json'
-            },
-            cache: 'no-store',
-            body: JSON.stringify({
-                code: code,
-                device_name: 'Другий пристрій Lampa'
-            })
-        })
-        .then(function (res) {
-            return res.json().then(function (data) {
-                if (!res.ok || data.success === false) {
-                    throw new Error(
-                        data.error || 'Помилка сполучення'
-                    );
-                }
 
                 return data;
+            })
+            .catch(function (error) {
+                if (showMessage) {
+                    notify(
+                        'Помилка авторизації: ' +
+                        error.message,
+                        'error',
+                        10000
+                    );
+                }
+
+                throw error;
             });
-        })
-        .then(function (data) {
-            if (!data.token) {
-                throw new Error(
-                    'Сервер не повернув токен пристрою'
-                );
-            }
-
-            Lampa.Storage.set(TOKEN_KEY, data.token);
-            Lampa.Storage.set(PAIR_CODE_KEY, '');
-
-            notify(
-                'Другий пристрій успішно підключено!',
-                'success'
-            );
-
-            verifyToken();
-        })
-        .catch(function (error) {
-            notify(
-                'Помилка сполучення: ' +
-                error.message,
-                'error'
-            );
-        });
     }
 
     // --------------------------------------------------
@@ -523,82 +440,26 @@
             }
         });
 
-        // Токен пристрою
         Lampa.SettingsApi.addParam({
             component: COMPONENT,
             param: {
                 name: TOKEN_KEY,
                 type: 'input',
                 values: '',
-                placeholder: 'Встав токен пристрою',
+                placeholder: 'Встав спільний токен',
                 default: ''
             },
             field: {
-                name: 'Токен доступу',
-                description: 'Персональний токен цього пристрою'
+                name: 'Спільний токен доступу',
+                description: 'Використовуй однаковий токен на всіх пристроях'
             },
             onChange: function () {
-                setTimeout(verifyToken, 300);
+                setTimeout(function () {
+                    verifyToken(true).catch(function () {});
+                }, 300);
             }
         });
 
-        // СПРАВЖНЯ КНОПКА СТВОРЕННЯ КОДУ
-        Lampa.SettingsApi.addParam({
-            component: COMPONENT,
-            param: {
-                name: PAIR_CREATE_KEY,
-                type: 'static'
-            },
-            field: {
-                name: 'Створити код сполучення',
-                description: 'Натисни, щоб отримати одноразовий код на 10 хвилин'
-            },
-            onRender: function (item) {
-                item.on('hover:enter', function () {
-                    console.log(
-                        '[Lampa Sync] Create pairing button pressed'
-                    );
-
-                    createPairingCode();
-                });
-            }
-        });
-
-        // Введення коду на другому пристрої
-        Lampa.SettingsApi.addParam({
-            component: COMPONENT,
-            param: {
-                name: PAIR_CODE_KEY,
-                type: 'input',
-                values: '',
-                placeholder: 'Введи 8-значний код',
-                default: ''
-            },
-            field: {
-                name: 'Код сполучення',
-                description: 'Введи код, створений на першому пристрої'
-            }
-        });
-
-        // СПРАВЖНЯ КНОПКА ПІДКЛЮЧЕННЯ
-        Lampa.SettingsApi.addParam({
-            component: COMPONENT,
-            param: {
-                name: PAIR_JOIN_KEY,
-                type: 'static'
-            },
-            field: {
-                name: 'Підключити цей пристрій',
-                description: 'Натисни, щоб підключити пристрій до облікового запису'
-            },
-            onRender: function (item) {
-                item.on('hover:enter', function () {
-                    pairDevice();
-                });
-            }
-        });
-
-        // Діагностика
         Lampa.SettingsApi.addParam({
             component: COMPONENT,
             param: {
@@ -665,16 +526,6 @@
         );
 
         var percent = Number(road.percent) || 0;
-
-        console.log(
-            '[Lampa Sync] Timeline detected:',
-            {
-                movieId: movieId,
-                time: time,
-                duration: duration,
-                percent: percent
-            }
-        );
 
         if (duration <= 0) return;
         if (time < 3 && percent < 95) return;
@@ -842,6 +693,12 @@
                     '[Lampa Sync] History load error:',
                     error.message
                 );
+
+                notify(
+                    'Помилка завантаження історії: ' +
+                    error.message,
+                    'error'
+                );
             });
     }
 
@@ -889,7 +746,7 @@
         }
 
         console.log(
-            '[Lampa Sync] Plugin 1.1.5 initialized'
+            '[Lampa Sync] Plugin 1.1.7 initialized'
         );
 
         if (getToken()) {

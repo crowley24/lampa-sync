@@ -1,22 +1,24 @@
 
 /**
- * Lampa Sync 1.0.1
- * Cross-device watch progress synchronization
+ * Lampa Sync 1.1.0
+ * External Player Timeline Synchronization
+ * Just+ Player / Android Lampa Timeline
  * Cloudflare Workers + D1
- * Settings compatibility fix
  */
 (function () {
     'use strict';
 
-    if (window.lampa_sync_plugin_101) return;
-    window.lampa_sync_plugin_101 = true;
+    if (window.lampa_sync_plugin_110) return;
+    window.lampa_sync_plugin_110 = true;
 
     var API = 'https://lampa-sync-api.unclezhenya24.workers.dev';
+
     var COMPONENT = 'lampa_sync';
     var TOKEN_KEY = 'lampa_sync_token';
     var ENABLE_KEY = 'lampa_sync_enabled';
 
-    var activeSession = null;
+    var remoteHashes = {};
+    var lastSaved = {};
 
     function notify(message, style) {
         if (window.Lampa && Lampa.Noty) {
@@ -41,7 +43,9 @@
         var token = getToken();
 
         if (!token) {
-            return Promise.reject(new Error('Токен не введено'));
+            return Promise.reject(
+                new Error('Токен не введено')
+            );
         }
 
         var options = {
@@ -53,12 +57,16 @@
             cache: 'no-store'
         };
 
-        if (body) options.body = JSON.stringify(body);
+        if (body) {
+            options.body = JSON.stringify(body);
+        }
 
         return fetch(API + path, options).then(function (res) {
             return res.json().then(function (data) {
                 if (!res.ok || data.success === false) {
-                    throw new Error(data.error || 'Помилка API');
+                    throw new Error(
+                        data.error || 'Помилка API'
+                    );
                 }
 
                 return data;
@@ -66,10 +74,35 @@
         });
     }
 
-    function verifyToken() {
-        var token = getToken();
+    function getCurrentCard() {
+        try {
+            var active = Lampa.Activity.active();
 
-        if (!token) {
+            if (active) {
+                return active.movie ||
+                    active.card ||
+                    active.object ||
+                    {};
+            }
+        } catch (e) {}
+
+        return {};
+    }
+
+    function getTitle() {
+        var card = getCurrentCard();
+
+        return String(
+            card.title ||
+            card.name ||
+            card.original_title ||
+            card.original_name ||
+            'Перегляд Lampa'
+        );
+    }
+
+    function verifyToken() {
+        if (!getToken()) {
             notify('Введи токен Lampa Sync');
             return;
         }
@@ -81,10 +114,13 @@
                     (data.device_name || 'пристрій'),
                     'success'
                 );
+
+                loadRemoteHistory();
             })
             .catch(function (error) {
                 notify(
-                    'Помилка авторизації: ' + error.message,
+                    'Помилка авторизації: ' +
+                    error.message,
                     'error'
                 );
             });
@@ -131,284 +167,254 @@
         });
     }
 
-    function getContent(data) {
-        var movie = data.movie || data.card || {};
+    function parseMovieId(value) {
+        var id = String(value || '');
 
-        var rawId =
-            movie.id ||
-            movie.tmdb_id ||
-            movie.movie_id ||
-            data.movie_id;
+        var episode = id.match(
+            /^(.+):s(\d+):e(\d+)$/
+        );
 
-        if (rawId === undefined || rawId === null || rawId === '') {
-            return null;
-        }
-
-        var season =
-            data.season ||
-            movie.season_number ||
-            movie.season ||
-            0;
-
-        var episode =
-            data.episode ||
-            movie.episode_number ||
-            movie.episode ||
-            0;
-
-        var type =
-            movie.media_type ||
-            movie.movie_type ||
-            movie.type ||
-            (movie.name || movie.original_name ? 'tv' : 'movie');
-
-        var movieId = String(rawId);
-
-        if (Number(season) > 0 && Number(episode) > 0) {
-            movieId += ':s' + season + ':e' + episode;
+        if (episode) {
+            return {
+                card: episode[1],
+                season: Number(episode[2]),
+                episode: Number(episode[3])
+            };
         }
 
         return {
-            movie_id: movieId,
-            movie_type: String(type),
-            title: String(
-                movie.title ||
-                movie.name ||
-                data.title ||
-                'Без назви'
-            )
+            card: id,
+            season: 0,
+            episode: 0
         };
     }
 
-    function getVideo() {
-        try {
-            return Lampa.PlayerVideo.video();
-        } catch (e) {
-            return null;
-        }
-    }
+    function makeMovieId(road) {
+        if (!road || !road.card) return '';
 
-    function cleanupSession() {
-        if (!activeSession) return;
+        var id = String(road.card);
 
-        var s = activeSession;
-
-        try {
-            Lampa.PlayerVideo.listener.remove(
-                'canplay',
-                s.onCanPlay
-            );
-
-            Lampa.PlayerVideo.listener.remove(
-                'timeupdate',
-                s.onTimeUpdate
-            );
-
-            Lampa.PlayerVideo.listener.remove(
-                'pause',
-                s.onPause
-            );
-
-            Lampa.PlayerVideo.listener.remove(
-                'ended',
-                s.onEnded
-            );
-
-            Lampa.Player.listener.remove(
-                'destroy',
-                s.onDestroy
-            );
-        } catch (e) {}
-
-        activeSession = null;
-    }
-
-    function saveProgress(session, force) {
-        if (!session || !enabled() || !getToken()) return;
-
-        var now = Date.now();
-
-        if (!force && now - session.lastSent < 20000) return;
-        if (session.saving) return;
-
-        var video = getVideo();
-
-        if (!video) return;
-
-        var time = Number(video.currentTime) || 0;
-        var duration = Number(video.duration) || 0;
-
-        if (!Number.isFinite(time) || !Number.isFinite(duration)) {
-            return;
+        if (
+            Number(road.season) > 0 &&
+            Number(road.episode) > 0
+        ) {
+            id += ':s' + Number(road.season);
+            id += ':e' + Number(road.episode);
         }
 
-        if (duration <= 0 || time < 3) return;
+        return id;
+    }
 
-        session.lastSent = now;
-        session.saving = true;
+    function getMovieType(card) {
+        return /(^|_)tv_/.test(String(card))
+            ? 'tv'
+            : 'movie';
+    }
+
+    function saveTimeline(event) {
+        if (!enabled() || !getToken()) return;
+
+        var data = event && event.data;
+
+        if (!data || !data.road) return;
+
+        var hash = String(data.hash || '');
+
+        if (!hash || remoteHashes[hash]) return;
+
+        var road = data.road;
+
+        var movieId = makeMovieId(road);
+
+        if (!movieId) return;
+
+        var time = Math.floor(Number(road.time) || 0);
+        var duration = Math.floor(Number(road.duration) || 0);
+        var percent = Number(road.percent) || 0;
+
+        if (duration <= 0) return;
+        if (time < 3 && percent < 95) return;
+
+        var signature = [
+            time,
+            duration,
+            Math.floor(percent)
+        ].join('_');
+
+        if (lastSaved[movieId] === signature) return;
+
+        lastSaved[movieId] = signature;
 
         request('/api/history', 'POST', {
-            movie_id: session.movie_id,
-            movie_type: session.movie_type,
-            title: session.title,
-            time: Math.floor(time),
-            duration: Math.floor(duration)
+            movie_id: movieId,
+            movie_type: getMovieType(road.card),
+            title: getTitle(),
+            time: time,
+            duration: duration
+        })
+        .then(function () {
+            console.log(
+                '[Lampa Sync] Saved:',
+                movieId,
+                time,
+                duration
+            );
+
+            notify(
+                'Прогрес збережено: ' + getTitle(),
+                'success'
+            );
         })
         .catch(function (error) {
+            delete lastSaved[movieId];
+
             console.warn(
                 '[Lampa Sync] Save error:',
                 error.message
             );
-        })
-        .finally(function () {
-            session.saving = false;
+
+            notify(
+                'Помилка збереження: ' + error.message,
+                'error'
+            );
         });
     }
 
-    function loadRemoteProgress(session) {
-        if (!session || !enabled() || !getToken()) return;
+    function makeRemoteHash(movieId) {
+        var hash = Lampa.Utils.hash(
+            'lampa_sync_' + movieId
+        );
+
+        return String(hash || 1);
+    }
+
+    function applyRemoteItem(item) {
+        if (!item || !item.movie_id) return;
+
+        var parsed = parseMovieId(item.movie_id);
+
+        if (!parsed.card) return;
+
+        var time = Number(item.time) || 0;
+        var duration = Number(item.duration) || 0;
+
+        if (duration <= 0 || time <= 0) return;
+
+        var isTv = getMovieType(parsed.card) === 'tv';
+
+        if (
+            isTv &&
+            (!parsed.season || !parsed.episode)
+        ) {
+            return;
+        }
+
+        var hash = makeRemoteHash(item.movie_id);
+
+        var params = {
+            hash: hash,
+            percent: Math.min(
+                100,
+                Math.round(time / duration * 100)
+            ),
+            time: time,
+            duration: duration,
+            updated: Number(item.updated_at || 0) * 1000,
+            card: parsed.card,
+            received: true
+        };
+
+        if (isTv) {
+            params.season = parsed.season;
+            params.episode = parsed.episode;
+        }
+
+        remoteHashes[hash] = true;
+
+        try {
+            Lampa.Timeline.update(params);
+        } catch (error) {
+            console.warn(
+                '[Lampa Sync] Timeline restore error:',
+                error
+            );
+        }
+
+        delete remoteHashes[hash];
+    }
+
+    function loadRemoteHistory() {
+        if (!enabled() || !getToken()) return;
+
+        if (
+            !Lampa.Timeline ||
+            !Lampa.Timeline.update ||
+            !Lampa.Utils ||
+            !Lampa.Utils.hash
+        ) {
+            console.warn(
+                '[Lampa Sync] Timeline API unavailable'
+            );
+            return;
+        }
 
         request('/api/history', 'GET')
             .then(function (data) {
-                if (activeSession !== session) return;
-
                 var history = data.history || [];
+                var restored = 0;
 
-                var item = history.find(function (entry) {
-                    return String(entry.movie_id) === session.movie_id;
+                history.forEach(function (item) {
+                    if (
+                        item.movie_id &&
+                        Number(item.duration) > 0
+                    ) {
+                        applyRemoteItem(item);
+                        restored++;
+                    }
                 });
 
-                if (!item) return;
+                console.log(
+                    '[Lampa Sync] Remote history loaded:',
+                    restored
+                );
 
-                var remoteTime = Number(item.time) || 0;
-                var remoteDuration = Number(item.duration) || 0;
-                var video = getVideo();
-
-                if (!video || remoteTime < 20) return;
-
-                var localTime = Number(video.currentTime) || 0;
-                var duration = Number(video.duration) || remoteDuration;
-
-                // Do not seek if the remote position is already behind.
-                if (remoteTime <= localTime + 20) return;
-
-                // Avoid seeking to the very end of a completed video.
-                if (duration > 0 && remoteTime >= duration - 30) {
-                    return;
-                }
-
-                try {
-                    video.currentTime = remoteTime;
-
-                    notify(
-                        'Відновлено перегляд з ' +
-                        Math.floor(remoteTime / 60) + ' хв.',
-                        'success'
-                    );
-                } catch (e) {
-                    console.warn('[Lampa Sync] Seek error:', e);
-                }
+                notify(
+                    'Синхронізовано записів: ' + restored,
+                    'success'
+                );
             })
             .catch(function (error) {
                 console.warn(
-                    '[Lampa Sync] Load error:',
+                    '[Lampa Sync] History load error:',
                     error.message
                 );
             });
     }
 
-    function playerStart(data) {
-        cleanupSession();
-
-        if (!enabled() || !getToken()) return;
-
-        var content = getContent(data || {});
-
-        if (!content) {
-            console.warn(
-                '[Lampa Sync] Не вдалося визначити ID фільму'
-            );
+    function init() {
+        if (
+            !window.Lampa ||
+            !Lampa.SettingsApi ||
+            !Lampa.Timeline ||
+            !Lampa.Timeline.listener
+        ) {
             return;
         }
 
-        var session = {
-            movie_id: content.movie_id,
-            movie_type: content.movie_type,
-            title: content.title,
-            lastSent: 0,
-            saving: false,
-            remoteLoaded: false
-        };
+        registerSettings();
 
-        session.onCanPlay = function () {
-            if (session.remoteLoaded) return;
-
-            session.remoteLoaded = true;
-            loadRemoteProgress(session);
-        };
-
-        session.onTimeUpdate = function () {
-            saveProgress(session, false);
-        };
-
-        session.onPause = function () {
-            saveProgress(session, true);
-        };
-
-        session.onEnded = function () {
-            saveProgress(session, true);
-        };
-
-        session.onDestroy = function () {
-            saveProgress(session, true);
-            cleanupSession();
-        };
-
-        activeSession = session;
-
-        Lampa.PlayerVideo.listener.follow(
-            'canplay',
-            session.onCanPlay
-        );
-
-        Lampa.PlayerVideo.listener.follow(
-            'timeupdate',
-            session.onTimeUpdate
-        );
-
-        Lampa.PlayerVideo.listener.follow(
-            'pause',
-            session.onPause
-        );
-
-        Lampa.PlayerVideo.listener.follow(
-            'ended',
-            session.onEnded
-        );
-
-        Lampa.Player.listener.follow(
-            'destroy',
-            session.onDestroy
+        Lampa.Timeline.listener.follow(
+            'update',
+            saveTimeline
         );
 
         console.log(
-            '[Lampa Sync] Playback:',
-            session.title,
-            session.movie_id
-        );
-    }
-
-    function init() {
-        if (!window.Lampa || !Lampa.SettingsApi) return;
-
-        registerSettings();
-
-        Lampa.Player.listener.follow(
-            'start',
-            playerStart
+            '[Lampa Sync] Plugin 1.1.0 initialized'
         );
 
-        console.log('[Lampa Sync] Plugin 1.0.1 initialized');
+        if (getToken()) {
+            loadRemoteHistory();
+        }
     }
 
     if (window.appready) {

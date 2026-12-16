@@ -1,27 +1,33 @@
 
 /**
- * Lampa Sync 1.1.2
+ * Lampa Sync 1.1.3
+ * External Player Timeline Synchronization
+ * Just+ Player / Android Lampa Timeline
+ * Automatic Movie ID Detection
  * Timeline Diagnostics Edition
- * External Player / Just+ Player
  * Cloudflare Workers + D1
  */
 (function () {
     'use strict';
 
-    if (window.lampa_sync_plugin_112) return;
-    window.lampa_sync_plugin_112 = true;
+    if (window.lampa_sync_plugin_113) return;
+    window.lampa_sync_plugin_113 = true;
 
     var API = 'https://lampa-sync-api.unclezhenya24.workers.dev';
 
     var COMPONENT = 'lampa_sync';
     var TOKEN_KEY = 'lampa_sync_token';
     var ENABLE_KEY = 'lampa_sync_enabled';
+    var DIAGNOSTIC_KEY = 'lampa_sync_copy_diagnostic';
 
     var remoteHashes = {};
     var lastSaved = {};
     var initialized = false;
     var diagnosticText = '';
-    var lastDiagnosticTime = 0;
+
+    // --------------------------------------------------
+    // NOTIFICATIONS
+    // --------------------------------------------------
 
     function notify(message, style) {
         if (window.Lampa && Lampa.Noty) {
@@ -31,6 +37,10 @@
             });
         }
     }
+
+    // --------------------------------------------------
+    // SETTINGS
+    // --------------------------------------------------
 
     function enabled() {
         return Lampa.Storage.get(ENABLE_KEY, true) !== false;
@@ -42,11 +52,17 @@
         ).trim();
     }
 
+    // --------------------------------------------------
+    // API REQUEST
+    // --------------------------------------------------
+
     function request(path, method, body) {
         var token = getToken();
 
         if (!token) {
-            return Promise.reject(new Error('Токен не введено'));
+            return Promise.reject(
+                new Error('Токен не введено')
+            );
         }
 
         var options = {
@@ -58,35 +74,26 @@
             cache: 'no-store'
         };
 
-        if (body) options.body = JSON.stringify(body);
+        if (body) {
+            options.body = JSON.stringify(body);
+        }
 
         return fetch(API + path, options).then(function (res) {
             return res.json().then(function (data) {
                 if (!res.ok || data.success === false) {
-                    throw new Error(data.error || 'Помилка API');
+                    throw new Error(
+                        data.error || 'Помилка API'
+                    );
                 }
+
                 return data;
             });
         });
     }
 
-    function safeStringify(value) {
-        try {
-            return JSON.stringify(value, function (key, val) {
-                if (/token|password|authorization|secret/i.test(key)) {
-                    return '[приховано]';
-                }
-
-                if (typeof val === 'function') {
-                    return '[function]';
-                }
-
-                return val;
-            }, 2);
-        } catch (e) {
-            return String(value);
-        }
-    }
+    // --------------------------------------------------
+    // CURRENT CARD
+    // --------------------------------------------------
 
     function getCurrentCard() {
         try {
@@ -103,50 +110,6 @@
         return {};
     }
 
-    function findCardId(object, depth) {
-        if (!object || typeof object !== 'object') return '';
-
-        depth = depth || 0;
-        if (depth > 3) return '';
-
-        var candidates = [
-            object.id,
-            object.movie_id,
-            object.card_id,
-            object.tmdb_id
-        ];
-
-        for (var i = 0; i < candidates.length; i++) {
-            var value = candidates[i];
-
-            if (
-                value !== undefined &&
-                value !== null &&
-                String(value).trim() !== ''
-            ) {
-                return String(value);
-            }
-        }
-
-        var keys = [
-            'movie',
-            'card',
-            'object',
-            'item',
-            'data',
-            'source'
-        ];
-
-        for (var j = 0; j < keys.length; j++) {
-            if (object[keys[j]] && typeof object[keys[j]] === 'object') {
-                var found = findCardId(object[keys[j]], depth + 1);
-                if (found) return found;
-            }
-        }
-
-        return '';
-    }
-
     function getTitle() {
         var card = getCurrentCard();
 
@@ -159,10 +122,106 @@
         );
     }
 
+    // --------------------------------------------------
+    // MOVIE ID DETECTION
+    // --------------------------------------------------
+
+    function makeMovieId(road) {
+        // Якщо Timeline вже передав ID картки
+        if (road && road.card) {
+            var id = String(road.card);
+
+            if (
+                Number(road.season) > 0 &&
+                Number(road.episode) > 0
+            ) {
+                id += ':s' + Number(road.season);
+                id += ':e' + Number(road.episode);
+            }
+
+            return id;
+        }
+
+        // Якщо road.card відсутній,
+        // отримуємо картку з активного об'єкта Lampa
+        var card = getCurrentCard();
+
+        if (!card || !card.id) {
+            return '';
+        }
+
+        // Використовуємо штатну функцію Lampa Timeline
+        try {
+            if (
+                Lampa.Timeline &&
+                typeof Lampa.Timeline.link === 'function'
+            ) {
+                var linked = Lampa.Timeline.link(
+                    card,
+                    road && road.season,
+                    road && road.episode
+                );
+
+                if (linked && linked.card) {
+                    var linkedId = String(linked.card);
+
+                    var season = Number(
+                        road && road.season
+                    ) || Number(linked.season) || 0;
+
+                    var episode = Number(
+                        road && road.episode
+                    ) || Number(linked.episode) || 0;
+
+                    if (season > 0 && episode > 0) {
+                        linkedId += ':s' + season;
+                        linkedId += ':e' + episode;
+                    }
+
+                    console.log(
+                        '[Lampa Sync] ID detected by Timeline.link:',
+                        linkedId
+                    );
+
+                    return linkedId;
+                }
+            }
+        } catch (error) {
+            console.warn(
+                '[Lampa Sync] Timeline.link error:',
+                error
+            );
+        }
+
+        // Резервний спосіб визначення ID
+        var type = card.original_name ? 'tv' : 'movie';
+
+        var fallbackId = type + '_' + String(card.id);
+
+        console.log(
+            '[Lampa Sync] ID detected by fallback:',
+            fallbackId
+        );
+
+        return fallbackId;
+    }
+
+    function getMovieType(card) {
+        if (card && typeof card === 'object') {
+            return card.original_name ? 'tv' : 'movie';
+        }
+
+        return /(^|_)tv_/.test(String(card))
+            ? 'tv'
+            : 'movie';
+    }
+
     function parseMovieId(value) {
         var id = String(value || '');
 
-        var episode = id.match(/^(.+):s(\d+):e(\d+)$/);
+        var episode = id.match(
+            /^(.+):s(\d+):e(\d+)$/
+        );
 
         if (episode) {
             return {
@@ -179,28 +238,35 @@
         };
     }
 
-    function makeMovieId(road) {
-        if (!road || !road.card) return '';
+    // --------------------------------------------------
+    // DIAGNOSTICS
+    // --------------------------------------------------
 
-        var id = String(road.card);
+    function safeStringify(value) {
+        try {
+            return JSON.stringify(value, function (key, val) {
+                if (
+                    /token|password|authorization|secret/i.test(key)
+                ) {
+                    return '[приховано]';
+                }
 
-        if (Number(road.season) > 0 && Number(road.episode) > 0) {
-            id += ':s' + Number(road.season);
-            id += ':e' + Number(road.episode);
+                if (typeof val === 'function') {
+                    return '[function]';
+                }
+
+                return val;
+            }, 2);
+        } catch (e) {
+            return String(value);
         }
-
-        return id;
-    }
-
-    function getMovieType(card) {
-        return /(^|_)tv_/.test(String(card)) ? 'tv' : 'movie';
     }
 
     function saveDiagnostic(event, data, road) {
         var active = getCurrentCard();
 
         diagnosticText =
-            'LAMPA SYNC 1.1.2 DIAGNOSTICS\n' +
+            'LAMPA SYNC 1.1.3 DIAGNOSTICS\n' +
             '============================\n\n' +
             'ROAD DATA:\n' +
             safeStringify(road) +
@@ -211,13 +277,8 @@
             '\n\nFULL EVENT:\n' +
             safeStringify(event);
 
-        lastDiagnosticTime = Date.now();
-
-        console.log('[Lampa Sync] Diagnostic data prepared');
-
-        notify(
-            'Діагностика готова. Відкрий налаштування Lampa Sync і натисни «Скопіювати діагностику».',
-            'success'
+        console.log(
+            '[Lampa Sync] Diagnostic data prepared'
         );
     }
 
@@ -228,48 +289,58 @@
         }
 
         if (
-            window.Lampa &&
-            Lampa.Platform &&
-            Lampa.Platform.tv
+            navigator.clipboard &&
+            navigator.clipboard.writeText
         ) {
-            // Резервний спосіб для Android TV
-        }
-
-        if (navigator.clipboard && navigator.clipboard.writeText) {
             navigator.clipboard.writeText(diagnosticText)
                 .then(function () {
-                    notify('Діагностику скопійовано. Надішли її сюди.', 'success');
+                    notify(
+                        'Діагностику скопійовано',
+                        'success'
+                    );
                 })
                 .catch(function () {
-                    notify('Не вдалося скопіювати. Спробуй ще раз.');
+                    copyDiagnosticFallback();
                 });
         } else {
-            var area = document.createElement('textarea');
-            area.value = diagnosticText;
-            area.style.position = 'fixed';
-            area.style.left = '0';
-            area.style.top = '0';
-            area.style.width = '100%';
-            area.style.height = '200px';
-            area.style.zIndex = '999999';
-            document.body.appendChild(area);
-            area.focus();
-            area.select();
-
-            try {
-                var copied = document.execCommand('copy');
-                notify(
-                    copied
-                        ? 'Діагностику скопійовано'
-                        : 'Виділи текст і скопіюй його вручну'
-                );
-            } catch (e) {
-                notify('Не вдалося скопіювати текст');
-            }
-
-            area.remove();
+            copyDiagnosticFallback();
         }
     }
+
+    function copyDiagnosticFallback() {
+        var area = document.createElement('textarea');
+
+        area.value = diagnosticText;
+        area.style.position = 'fixed';
+        area.style.left = '0';
+        area.style.top = '0';
+        area.style.width = '100%';
+        area.style.height = '200px';
+        area.style.zIndex = '999999';
+
+        document.body.appendChild(area);
+
+        area.focus();
+        area.select();
+
+        try {
+            var copied = document.execCommand('copy');
+
+            notify(
+                copied
+                    ? 'Діагностику скопійовано'
+                    : 'Не вдалося скопіювати діагностику'
+            );
+        } catch (e) {
+            notify('Не вдалося скопіювати текст');
+        }
+
+        area.remove();
+    }
+
+    // --------------------------------------------------
+    // AUTHENTICATION
+    // --------------------------------------------------
 
     function verifyToken() {
         if (!getToken()) {
@@ -284,12 +355,21 @@
                     (data.device_name || 'пристрій'),
                     'success'
                 );
+
                 loadRemoteHistory();
             })
             .catch(function (error) {
-                notify('Помилка авторизації: ' + error.message, 'error');
+                notify(
+                    'Помилка авторизації: ' +
+                    error.message,
+                    'error'
+                );
             });
     }
+
+    // --------------------------------------------------
+    // SETTINGS REGISTRATION
+    // --------------------------------------------------
 
     function registerSettings() {
         if (!Lampa.SettingsApi) return;
@@ -334,7 +414,7 @@
         Lampa.SettingsApi.addParam({
             component: COMPONENT,
             param: {
-                name: 'lampa_sync_copy_diagnostic',
+                name: DIAGNOSTIC_KEY,
                 type: 'trigger',
                 default: false
             },
@@ -348,15 +428,21 @@
         });
     }
 
+    // --------------------------------------------------
+    // TIMELINE SAVE
+    // --------------------------------------------------
+
     function saveTimeline(event) {
         if (!enabled() || !getToken()) return;
 
         var data = event && event.data;
 
+        // Підтримка глобальної події state:changed
         if (data && data.target === 'timeline') {
             data = data.data;
         }
 
+        // Підтримка вкладеної структури події
         if (data && data.data && !data.road) {
             data = data.data;
         }
@@ -368,8 +454,12 @@
         var road = data.road;
         var hash = String(data.hash || '');
 
-        if (hash && remoteHashes[hash]) return;
+        // Не зберігаємо події, створені віддаленим відновленням
+        if (hash && remoteHashes[hash]) {
+            return;
+        }
 
+        // Отримуємо ID навіть без road.card
         var movieId = makeMovieId(road);
 
         if (!movieId) {
@@ -382,9 +472,25 @@
             return;
         }
 
-        var time = Math.floor(Number(road.time) || 0);
-        var duration = Math.floor(Number(road.duration) || 0);
+        var time = Math.floor(
+            Number(road.time) || 0
+        );
+
+        var duration = Math.floor(
+            Number(road.duration) || 0
+        );
+
         var percent = Number(road.percent) || 0;
+
+        console.log(
+            '[Lampa Sync] Timeline detected:',
+            {
+                movieId: movieId,
+                time: time,
+                duration: duration,
+                percent: percent
+            }
+        );
 
         if (duration <= 0) return;
         if (time < 3 && percent < 95) return;
@@ -395,28 +501,60 @@
             Math.floor(percent)
         ].join('_');
 
-        if (lastSaved[movieId] === signature) return;
+        if (lastSaved[movieId] === signature) {
+            return;
+        }
 
         lastSaved[movieId] = signature;
 
+        var currentCard = getCurrentCard();
+
         request('/api/history', 'POST', {
             movie_id: movieId,
-            movie_type: getMovieType(road.card),
+            movie_type: getMovieType(
+                road.card || currentCard
+            ),
             title: getTitle(),
             time: time,
             duration: duration
         })
         .then(function () {
-            notify('Прогрес збережено: ' + getTitle(), 'success');
+            console.log(
+                '[Lampa Sync] Saved:',
+                movieId,
+                time,
+                duration
+            );
+
+            notify(
+                'Прогрес збережено: ' + getTitle(),
+                'success'
+            );
         })
         .catch(function (error) {
             delete lastSaved[movieId];
-            notify('Помилка збереження: ' + error.message, 'error');
+
+            console.warn(
+                '[Lampa Sync] Save error:',
+                error
+            );
+
+            notify(
+                'Помилка збереження: ' + error.message,
+                'error'
+            );
         });
     }
 
+    // --------------------------------------------------
+    // REMOTE HISTORY RESTORE
+    // --------------------------------------------------
+
     function makeRemoteHash(movieId) {
-        var hash = Lampa.Utils.hash('lampa_sync_' + movieId);
+        var hash = Lampa.Utils.hash(
+            'lampa_sync_' + movieId
+        );
+
         return String(hash || 1);
     }
 
@@ -424,6 +562,7 @@
         if (!item || !item.movie_id) return;
 
         var parsed = parseMovieId(item.movie_id);
+
         if (!parsed.card) return;
 
         var time = Number(item.time) || 0;
@@ -433,13 +572,21 @@
 
         var isTv = getMovieType(parsed.card) === 'tv';
 
-        if (isTv && (!parsed.season || !parsed.episode)) return;
+        if (
+            isTv &&
+            (!parsed.season || !parsed.episode)
+        ) {
+            return;
+        }
 
         var hash = makeRemoteHash(item.movie_id);
 
         var params = {
             hash: hash,
-            percent: Math.min(100, Math.round(time / duration * 100)),
+            percent: Math.min(
+                100,
+                Math.round(time / duration * 100)
+            ),
             time: time,
             duration: duration,
             updated: Number(item.updated_at || 0) * 1000,
@@ -457,7 +604,10 @@
         try {
             Lampa.Timeline.update(params);
         } catch (error) {
-            console.warn('[Lampa Sync] Restore error:', error);
+            console.warn(
+                '[Lampa Sync] Timeline restore error:',
+                error
+            );
         }
 
         delete remoteHashes[hash];
@@ -471,7 +621,12 @@
             !Lampa.Timeline.update ||
             !Lampa.Utils ||
             !Lampa.Utils.hash
-        ) return;
+        ) {
+            console.warn(
+                '[Lampa Sync] Timeline API unavailable'
+            );
+            return;
+        }
 
         request('/api/history', 'GET')
             .then(function (data) {
@@ -479,18 +634,36 @@
                 var restored = 0;
 
                 history.forEach(function (item) {
-                    if (item.movie_id && Number(item.duration) > 0) {
+                    if (
+                        item.movie_id &&
+                        Number(item.duration) > 0
+                    ) {
                         applyRemoteItem(item);
                         restored++;
                     }
                 });
 
-                notify('Синхронізовано записів: ' + restored, 'success');
+                console.log(
+                    '[Lampa Sync] Remote history loaded:',
+                    restored
+                );
+
+                notify(
+                    'Синхронізовано записів: ' + restored,
+                    'success'
+                );
             })
             .catch(function (error) {
-                console.warn('[Lampa Sync] History load error:', error);
+                console.warn(
+                    '[Lampa Sync] History load error:',
+                    error.message
+                );
             });
     }
+
+    // --------------------------------------------------
+    // INITIALIZATION
+    // --------------------------------------------------
 
     function init() {
         if (initialized) return;
@@ -500,29 +673,46 @@
             !Lampa.SettingsApi ||
             !Lampa.Timeline ||
             !Lampa.Timeline.listener
-        ) return;
+        ) {
+            return;
+        }
 
         initialized = true;
 
         registerSettings();
 
-        Lampa.Timeline.listener.follow('update', saveTimeline);
+        // Основна подія Timeline
+        Lampa.Timeline.listener.follow(
+            'update',
+            saveTimeline
+        );
 
-        if (Lampa.Listener && Lampa.Listener.follow) {
-            Lampa.Listener.follow('state:changed', function (event) {
-                if (
-                    event &&
-                    event.data &&
-                    event.data.target === 'timeline'
-                ) {
-                    saveTimeline(event);
+        // Додаткова глобальна подія Timeline
+        if (
+            Lampa.Listener &&
+            Lampa.Listener.follow
+        ) {
+            Lampa.Listener.follow(
+                'state:changed',
+                function (event) {
+                    if (
+                        event &&
+                        event.data &&
+                        event.data.target === 'timeline'
+                    ) {
+                        saveTimeline(event);
+                    }
                 }
-            });
+            );
         }
 
-        console.log('[Lampa Sync] Plugin 1.1.2 initialized');
+        console.log(
+            '[Lampa Sync] Plugin 1.1.3 initialized'
+        );
 
-        if (getToken()) loadRemoteHistory();
+        if (getToken()) {
+            loadRemoteHistory();
+        }
     }
 
     if (window.appready) {
@@ -532,9 +722,14 @@
         Lampa.Listener &&
         Lampa.Listener.follow
     ) {
-        Lampa.Listener.follow('app', function (event) {
-            if (event.type === 'ready') init();
-        });
+        Lampa.Listener.follow(
+            'app',
+            function (event) {
+                if (event.type === 'ready') {
+                    init();
+                }
+            }
+        );
     }
 
 })();

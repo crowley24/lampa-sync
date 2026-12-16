@@ -2,7 +2,7 @@
 const CORS_HEADERS = {
     "Access-Control-Allow-Origin": "*",
     "Access-Control-Allow-Methods": "GET, POST, PUT, DELETE, OPTIONS",
-    "Access-Control-Allow-Headers": "Content-Type, Authorization",
+    "Access-Control-Allow-Headers": "Content-Type, Authorization, X-User-Id",
     "Content-Type": "application/json; charset=utf-8"
 };
 
@@ -29,43 +29,77 @@ async function readBody(request) {
     }
 }
 
+function normalizeNumber(value) {
+    const number = Number(value);
+    if (!Number.isFinite(number)) return 0;
+    return Math.max(0, Math.floor(number));
+}
+
 export default {
     async fetch(request, env) {
         const url = new URL(request.url);
         const path = url.pathname.replace(/\/+$/, "") || "/";
+        const method = request.method;
 
-        if (request.method === "OPTIONS") {
+        // CORS preflight
+        if (method === "OPTIONS") {
             return new Response(null, {
                 status: 204,
                 headers: CORS_HEADERS
             });
         }
 
-        if (!env.DB) {
-            return response({
-                success: false,
-                error: "D1 database binding DB is missing"
-            }, 500);
-        }
-
         try {
-            // Health check
-            if (path === "/health" && request.method === "GET") {
+            // API home
+            if (path === "/" && method === "GET") {
+                return response({
+                    success: true,
+                    name: "Lampa Sync API",
+                    version: "1.0.0",
+                    status: "running",
+                    database: Boolean(env.DB),
+                    endpoints: {
+                        status: "/api/status",
+                        health: "/health",
+                        getHistory: "GET /api/history",
+                        saveHistory: "POST /api/history",
+                        updateHistory: "PUT /api/history",
+                        deleteHistory: "DELETE /api/history",
+                        clearHistory: "POST /api/history/clear"
+                    }
+                });
+            }
+
+            // Check database binding
+            if (!env.DB) {
+                return response({
+                    success: false,
+                    error: "D1 database binding DB is missing"
+                }, 500);
+            }
+
+            // API status
+            if (
+                (path === "/api/status" || path === "/health") &&
+                method === "GET"
+            ) {
                 const result = await env.DB
                     .prepare("SELECT 1 AS status")
                     .first();
 
                 return response({
                     success: true,
+                    name: "Lampa Sync API",
+                    version: "1.0.0",
                     status: "ok",
                     database: result?.status === 1
                 });
             }
 
-            // Get watch history
+            // GET WATCH HISTORY
             if (
                 (path === "/history" || path === "/api/history") &&
-                request.method === "GET"
+                method === "GET"
             ) {
                 const userId = getUserId(request, url);
 
@@ -96,18 +130,19 @@ export default {
 
                 return response({
                     success: true,
+                    count: result.results?.length || 0,
                     history: result.results || []
                 });
             }
 
-            // Add or update watch history
+            // ADD OR UPDATE WATCH HISTORY
             if (
                 (path === "/history" || path === "/api/history") &&
-                (request.method === "POST" || request.method === "PUT")
+                (method === "POST" || method === "PUT")
             ) {
                 const body = await readBody(request);
 
-                if (!body) {
+                if (!body || typeof body !== "object") {
                     return response({
                         success: false,
                         error: "Invalid JSON body"
@@ -115,10 +150,14 @@ export default {
                 }
 
                 const userId = String(
-                    body.user_id || request.headers.get("X-User-Id") || ""
+                    body.user_id ||
+                    request.headers.get("X-User-Id") ||
+                    ""
                 ).trim();
 
-                const movieId = String(body.movie_id || "").trim();
+                const movieId = String(
+                    body.movie_id || ""
+                ).trim();
 
                 if (!userId || !movieId) {
                     return response({
@@ -129,25 +168,20 @@ export default {
 
                 const id = String(
                     body.id || `${userId}_${movieId}`
-                );
+                ).trim();
 
-                const movieType = body.movie_type
-                    ? String(body.movie_type)
-                    : null;
+                const movieType =
+                    body.movie_type != null
+                        ? String(body.movie_type)
+                        : null;
 
-                const title = body.title
-                    ? String(body.title)
-                    : null;
+                const title =
+                    body.title != null
+                        ? String(body.title)
+                        : null;
 
-                const time = Math.max(
-                    0,
-                    Math.floor(Number(body.time) || 0)
-                );
-
-                const duration = Math.max(
-                    0,
-                    Math.floor(Number(body.duration) || 0)
-                );
+                const time = normalizeNumber(body.time);
+                const duration = normalizeNumber(body.duration);
 
                 await env.DB
                     .prepare(`
@@ -162,6 +196,7 @@ export default {
                             updated_at
                         )
                         VALUES (?, ?, ?, ?, ?, ?, ?, unixepoch())
+
                         ON CONFLICT(id) DO UPDATE SET
                             user_id = excluded.user_id,
                             movie_id = excluded.movie_id,
@@ -185,14 +220,18 @@ export default {
                 return response({
                     success: true,
                     message: "History saved",
-                    id
+                    id,
+                    user_id: userId,
+                    movie_id: movieId,
+                    time,
+                    duration
                 });
             }
 
-            // Delete one history entry
+            // DELETE ONE HISTORY ENTRY
             if (
                 (path === "/history" || path === "/api/history") &&
-                request.method === "DELETE"
+                method === "DELETE"
             ) {
                 const userId = getUserId(request, url);
                 const movieId = url.searchParams.get("movie_id");
@@ -231,14 +270,20 @@ export default {
                 });
             }
 
-            // Delete all history for a user
+            // CLEAR ALL HISTORY FOR ONE USER
             if (
-                (path === "/history/clear" || path === "/api/history/clear") &&
-                request.method === "POST"
+                (
+                    path === "/history/clear" ||
+                    path === "/api/history/clear"
+                ) &&
+                method === "POST"
             ) {
                 const body = await readBody(request);
+
                 const userId = String(
-                    body?.user_id || request.headers.get("X-User-Id") || ""
+                    body?.user_id ||
+                    request.headers.get("X-User-Id") ||
+                    ""
                 ).trim();
 
                 if (!userId) {
@@ -258,14 +303,17 @@ export default {
 
                 return response({
                     success: true,
+                    message: "History cleared",
                     deleted: result.meta?.changes || 0
                 });
             }
 
+            // UNKNOWN ROUTE
             return response({
                 success: false,
                 error: "Route not found",
-                path
+                path,
+                method
             }, 404);
 
         } catch (error) {

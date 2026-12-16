@@ -1,6 +1,5 @@
-
 /**
- * Lampa Sync 1.2.5
+ * Lampa Sync 1.2.6
  * Premium Settings UI
  * Shared Token Synchronization
  * Just+ Player / VIY / Android Lampa Timeline
@@ -20,8 +19,8 @@
 (function () {
     'use strict';
 
-    if (window.lampa_sync_plugin_125) return;
-    window.lampa_sync_plugin_125 = true;
+    if (window.lampa_sync_plugin_126) return;
+    window.lampa_sync_plugin_126 = true;
 
     var API = 'https://lampa-sync-api.unclezhenya24.workers.dev';
     var COMPONENT = 'lampa_sync';
@@ -34,7 +33,7 @@
     var DIAGNOSTIC_DATA_KEY = 'lampa_sync_diagnostic_data';
     var CHECK_KEY = 'lampa_sync_check_connection';
 
-    var VERSION = '1.2.5';
+    var VERSION = '1.2.6';
 
     var SYNC_INTERVAL = 120000;
     var RETRY_MIN = 30000;
@@ -62,8 +61,8 @@
     var saveDrainTimer = null;
     var saveRetryCount = 0;
 
-    // Пріоритетне збереження після закриття плеєра
     var immediateSaveRequested = false;
+    var playerCloseListenerRegistered = false;
 
     var initialized = false;
     var diagnosticText = '';
@@ -268,7 +267,6 @@
             var finished = false;
             var timer = null;
             var controller = externalController || null;
-            var ownController = false;
 
             if (
                 !controller &&
@@ -276,7 +274,6 @@
             ) {
                 try {
                     controller = new AbortController();
-                    ownController = true;
                 } catch (e) {
                     controller = null;
                 }
@@ -425,8 +422,7 @@
                 throw error;
             });
     }
-
-    // --------------------------------------------------
+        // --------------------------------------------------
     // CURRENT CARD
     // --------------------------------------------------
 
@@ -688,8 +684,26 @@
         writeDiagnostic('PLAYER CLOSED — IMMEDIATE SAVE', {
             queued: Object.keys(saveQueue).length,
             save_running: saveRunning,
-            history_loading: !!historyLoading
+            active_save_id: activeSaveId || null,
+            history_loading: !!historyLoading,
+            retry_timer_pending: !!saveRetryTimer
         });
+
+        // Закриття плеєра має пріоритет над відкладеним повтором.
+        // Тайм-аути HTTP залишаються незмінними.
+        if (saveRetryTimer) {
+            clearTimeout(saveRetryTimer);
+            saveRetryTimer = null;
+
+            writeDiagnostic('SAVE RETRY BYPASSED FOR PLAYER CLOSE', {
+                queued: Object.keys(saveQueue).length
+            });
+        }
+
+        if (saveDrainTimer) {
+            clearTimeout(saveDrainTimer);
+            saveDrainTimer = null;
+        }
 
         if (historyLoading) {
             interruptHistoryForSave('player_close');
@@ -703,11 +717,13 @@
             return;
         }
 
-        if (saveRunning) return;
+        if (saveRunning) {
+            writeDiagnostic('IMMEDIATE SAVE WAITING FOR ACTIVE POST', {
+                active_save_id: activeSaveId || null,
+                queued: Object.keys(saveQueue).length
+            });
 
-        if (saveDrainTimer) {
-            clearTimeout(saveDrainTimer);
-            saveDrainTimer = null;
+            return;
         }
 
         drainSaveQueue();
@@ -769,9 +785,17 @@
             return;
         }
 
-        if (saveRetryTimer) return;
+        // Якщо закриття плеєра запросило негайне збереження,
+        // не чекаємо таймера повторної спроби.
+        if (saveRetryTimer) {
+            if (!immediateSaveRequested) return;
+
+            clearTimeout(saveRetryTimer);
+            saveRetryTimer = null;
+        }
 
         var ids = Object.keys(saveQueue);
+
         if (!ids.length) {
             immediateSaveRequested = false;
             return;
@@ -894,11 +918,14 @@
                     7000
                 );
 
+                // Після невдалого POST повертаємося до звичайного
+                // механізму повторів, без циклу миттєвих запитів.
+                immediateSaveRequested = false;
+
                 scheduleSaveRetry(retryDelay);
             });
     }
-
-    // --------------------------------------------------
+        // --------------------------------------------------
     // AUTHENTICATION
     // --------------------------------------------------
 
@@ -1431,8 +1458,7 @@
             return false;
         }
     }
-
-    // --------------------------------------------------
+        // --------------------------------------------------
     // REMOTE HISTORY LOAD
     // --------------------------------------------------
 
@@ -1770,44 +1796,60 @@
         initialized = true;
         registerSettings();
 
-        writeDiagnostic('PLUGIN INITIALIZED', {
-            version: VERSION,
-            enabled: enabled(),
-            token_present: !!getToken(),
-            timeline_available: !!Lampa.Timeline,
-            hash_available: !!(
-                Lampa.Utils &&
-                Lampa.Utils.hash
-            ),
-            automatic_sync_interval: SYNC_INTERVAL,
-            automatic_refresh_enabled: autoRefreshEnabled(),
-            priority_save_queue_enabled: true,
-            abort_history_for_save: true,
-            immediate_save_on_player_close: true,
-            save_retry_enabled: true,
-            improved_get_timeout: GET_TIMEOUT,
-            duplicate_connection_check_protection: true
-        });
-
         Lampa.Timeline.listener.follow(
             'update',
             saveTimeline
         );
 
-        // Миттєве відправлення прогресу після закриття плеєра
+        // Реєстрація обробника закриття плеєра.
+        // Після закриття запускаємо пріоритетне збереження.
+        playerCloseListenerRegistered = false;
+
         if (
             Lampa.Player &&
             Lampa.Player.listener &&
-            Lampa.Player.listener.follow
+            typeof Lampa.Player.listener.follow === 'function'
         ) {
-            Lampa.Player.listener.follow(
-                'close',
-                function () {
-                    setTimeout(function () {
-                        flushSaveQueueImmediately();
-                    }, 0);
-                }
-            );
+            try {
+                Lampa.Player.listener.follow(
+                    'close',
+                    function () {
+                        writeDiagnostic('PLAYER CLOSE EVENT RECEIVED', {
+                            queued: Object.keys(saveQueue).length,
+                            save_running: saveRunning,
+                            history_loading: !!historyLoading
+                        });
+
+                        setTimeout(function () {
+                            flushSaveQueueImmediately();
+                        }, 0);
+                    }
+                );
+
+                playerCloseListenerRegistered = true;
+
+                writeDiagnostic('PLAYER CLOSE LISTENER REGISTERED', {
+                    success: true
+                });
+            } catch (error) {
+                writeDiagnostic('PLAYER CLOSE LISTENER REGISTRATION FAILURE', {
+                    success: false,
+                    error: error.message
+                });
+            }
+        } else {
+            writeDiagnostic('PLAYER CLOSE LISTENER UNAVAILABLE', {
+                player_available: !!Lampa.Player,
+                listener_available: !!(
+                    Lampa.Player &&
+                    Lampa.Player.listener
+                ),
+                follow_available: !!(
+                    Lampa.Player &&
+                    Lampa.Player.listener &&
+                    Lampa.Player.listener.follow
+                )
+            });
         }
 
         if (
@@ -1827,6 +1869,26 @@
                 }
             );
         }
+
+        writeDiagnostic('PLUGIN INITIALIZED', {
+            version: VERSION,
+            enabled: enabled(),
+            token_present: !!getToken(),
+            timeline_available: !!Lampa.Timeline,
+            hash_available: !!(
+                Lampa.Utils &&
+                Lampa.Utils.hash
+            ),
+            automatic_sync_interval: SYNC_INTERVAL,
+            automatic_refresh_enabled: autoRefreshEnabled(),
+            priority_save_queue_enabled: true,
+            abort_history_for_save: true,
+            immediate_save_on_player_close: true,
+            player_close_listener_registered: playerCloseListenerRegistered,
+            save_retry_enabled: true,
+            improved_get_timeout: GET_TIMEOUT,
+            duplicate_connection_check_protection: true
+        });
 
         console.log(
             '[Lampa Sync] Plugin ' + VERSION + ' initialized'

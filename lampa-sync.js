@@ -1,11 +1,11 @@
 
 /**
- * Lampa Sync 1.2.2
+ * Lampa Sync 1.2.3
  * Shared Token Synchronization
  * Just+ Player / VIY / Android Lampa Timeline
  * Original Title Hash Restoration
  * Cross-device Watch History
- * Automatic Background History Refresh
+ * Configurable Automatic Background History Refresh
  * Newer Progress Protection
  * Priority Save Queue
  * Abort History GET When Local Progress Changes
@@ -16,8 +16,8 @@
 (function () {
     'use strict';
 
-    if (window.lampa_sync_plugin_122) return;
-    window.lampa_sync_plugin_122 = true;
+    if (window.lampa_sync_plugin_123) return;
+    window.lampa_sync_plugin_123 = true;
 
     var API = 'https://lampa-sync-api.unclezhenya24.workers.dev';
 
@@ -26,13 +26,16 @@
     var TOKEN_KEY = 'lampa_sync_token';
     var ENABLE_KEY = 'lampa_sync_enabled';
 
+    var AUTO_REFRESH_KEY = 'lampa_sync_auto_refresh';
+
     var DIAGNOSTIC_KEY = 'lampa_sync_copy_diagnostic';
     var DIAGNOSTIC_DATA_KEY = 'lampa_sync_diagnostic_data';
     var CHECK_KEY = 'lampa_sync_check_connection';
 
-    var VERSION = '1.2.2';
+    var VERSION = '1.2.3';
 
-    var SYNC_INTERVAL = 30000;
+    // Автоматичне оновлення кожні 2 хвилини.
+    var SYNC_INTERVAL = 120000;
 
     var RETRY_MIN = 30000;
     var RETRY_MAX = 300000;
@@ -86,11 +89,15 @@
     }
 
     // --------------------------------------------------
-    // SETTINGS
+    // SETTINGS HELPERS
     // --------------------------------------------------
 
     function enabled() {
         return Lampa.Storage.get(ENABLE_KEY, true) !== false;
+    }
+
+    function autoRefreshEnabled() {
+        return Lampa.Storage.get(AUTO_REFRESH_KEY, true) !== false;
     }
 
     function getToken() {
@@ -895,6 +902,37 @@
     }
 
     // --------------------------------------------------
+    // AUTOMATIC REFRESH SETTING
+    // --------------------------------------------------
+
+    function updateAutomaticRefresh() {
+        if (syncTimer) {
+            clearTimeout(syncTimer);
+            syncTimer = null;
+        }
+
+        retryCount = 0;
+
+        if (!autoRefreshEnabled()) {
+            writeDiagnostic('AUTOMATIC SYNC DISABLED', {
+                reason: 'setting_disabled',
+                periodic_get: false
+            });
+
+            return;
+        }
+
+        writeDiagnostic('AUTOMATIC SYNC SETTING ENABLED', {
+            interval_ms: SYNC_INTERVAL,
+            next_check_ms: SYNC_INTERVAL
+        });
+
+        if (initialized) {
+            scheduleHistorySync(SYNC_INTERVAL);
+        }
+    }
+
+    // --------------------------------------------------
     // SETTINGS
     // --------------------------------------------------
 
@@ -917,6 +955,22 @@
             field: {
                 name: 'Увімкнути синхронізацію',
                 description: 'Автоматична синхронізація перегляду'
+            }
+        });
+
+        Lampa.SettingsApi.addParam({
+            component: COMPONENT,
+            param: {
+                name: AUTO_REFRESH_KEY,
+                type: 'trigger',
+                default: true
+            },
+            field: {
+                name: 'Автоматичне оновлення з інших пристроїв',
+                description: 'Перевіряти новий прогрес кожні 2 хвилини. Вимкнення зупиняє періодичні GET-запити.'
+            },
+            onChange: function () {
+                setTimeout(updateAutomaticRefresh, 200);
             }
         });
 
@@ -1349,8 +1403,6 @@
                 return true;
             })
             .catch(function (error) {
-                // Це не помилка мережі: GET перервано навмисно,
-                // щоб швидше зберегти новий локальний таймкод.
                 if (historyAbortForSave) {
                     writeDiagnostic('HISTORY LOAD PREEMPTED', {
                         reason: 'local_save_priority',
@@ -1380,14 +1432,12 @@
                 return false;
             })
             .then(function (result) {
-                // Не очищаємо стан іншого запиту, якщо він уже почався.
                 if (historyLoading === thisHistoryRequest) {
                     historyLoading = null;
                     historyController = null;
                     historyAbortForSave = false;
                 }
 
-                // Відразу запускаємо пріоритетне збереження.
                 if (hasQueuedSaves()) {
                     scheduleSaveDrain(0);
                 }
@@ -1410,7 +1460,7 @@
             syncTimer = null;
         }
 
-        if (!initialized) return;
+        if (!initialized || !autoRefreshEnabled()) return;
 
         syncTimer = setTimeout(
             runScheduledHistorySync,
@@ -1421,7 +1471,9 @@
     function runScheduledHistorySync() {
         syncTimer = null;
 
-        if (!initialized) return;
+        if (!initialized || !autoRefreshEnabled()) {
+            return;
+        }
 
         if (!enabled() || !getToken()) {
             scheduleHistorySync(60000);
@@ -1430,10 +1482,15 @@
 
         writeDiagnostic('AUTOMATIC SYNC START', {
             interval: SYNC_INTERVAL,
-            retry_count: retryCount
+            retry_count: retryCount,
+            auto_refresh_enabled: true
         });
 
         loadRemoteHistory().then(function (success) {
+            if (!autoRefreshEnabled()) {
+                return;
+            }
+
             if (success) {
                 retryCount = 0;
 
@@ -1443,8 +1500,6 @@
 
                 scheduleHistorySync(SYNC_INTERVAL);
             } else {
-                // Якщо GET був перерваний заради POST,
-                // не вважаємо це мережевою помилкою.
                 if (historyAbortForSave || hasQueuedSaves() || saveRunning) {
                     writeDiagnostic('AUTOMATIC SYNC DEFERRED', {
                         reason: 'save_has_priority',
@@ -1479,6 +1534,15 @@
         if (!initialized) return;
 
         retryCount = 0;
+
+        if (!autoRefreshEnabled()) {
+            writeDiagnostic('AUTOMATIC SYNC DISABLED', {
+                reason: 'setting_disabled',
+                periodic_get: false
+            });
+
+            return;
+        }
 
         writeDiagnostic('AUTOMATIC SYNC ENABLED', {
             interval_ms: SYNC_INTERVAL,
@@ -1519,6 +1583,7 @@
                 Lampa.Utils.hash
             ),
             automatic_sync_interval: SYNC_INTERVAL,
+            automatic_refresh_enabled: autoRefreshEnabled(),
             priority_save_queue_enabled: true,
             abort_history_for_save: true,
             save_retry_enabled: true
@@ -1551,6 +1616,8 @@
             '[Lampa Sync] Plugin ' + VERSION + ' initialized'
         );
 
+        // Початкове завантаження історії залишається
+        // незалежним від перемикача автоматичного оновлення.
         if (getToken()) {
             loadRemoteHistory();
         }

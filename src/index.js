@@ -3,19 +3,109 @@ const CORS_HEADERS = {
     "Access-Control-Allow-Origin": "*",
     "Access-Control-Allow-Methods": "GET, POST, PUT, DELETE, OPTIONS",
     "Access-Control-Allow-Headers": "Content-Type, Authorization, X-User-Id",
+    "Access-Control-Expose-Headers": "X-Request-Id, Server-Timing",
     "Content-Type": "application/json; charset=utf-8",
     "Cache-Control": "no-store"
 };
 
-const VERSION = "2.0.1";
+const VERSION = "2.0.2";
 const PAIRING_LIFETIME = 600;
 
-function response(data, status = 200) {
+/* =========================================================
+   DIAGNOSTICS
+========================================================= */
+
+function createDiagnostics(request, path) {
+    return {
+        request_id: crypto.randomUUID(),
+        method: request.method,
+        path,
+        started_at: Date.now(),
+        started_perf: performance.now(),
+        steps: {},
+        logged: false
+    };
+}
+
+async function timed(diag, name, callback) {
+    const started = performance.now();
+
+    try {
+        return await callback();
+    } finally {
+        diag.steps[name] = Number(
+            (performance.now() - started).toFixed(2)
+        );
+    }
+}
+
+function logDiagnostics(diag, status, error = null, extra = {}) {
+    if (!diag || diag.logged) return;
+
+    diag.logged = true;
+
+    const total = Number(
+        (performance.now() - diag.started_perf).toFixed(2)
+    );
+
+    const record = {
+        event: error ? "REQUEST_ERROR" : "REQUEST_COMPLETE",
+        version: VERSION,
+        request_id: diag.request_id,
+        method: diag.method,
+        path: diag.path,
+        status,
+        total_ms: total,
+        steps_ms: diag.steps,
+        timestamp: new Date().toISOString(),
+        ...extra
+    };
+
+    if (error) {
+        record.error = String(
+            error.message || error
+        );
+
+        console.error(
+            "[LAMPA SYNC DIAGNOSTICS]",
+            JSON.stringify(record)
+        );
+    } else {
+        console.log(
+            "[LAMPA SYNC DIAGNOSTICS]",
+            JSON.stringify(record)
+        );
+    }
+}
+
+function response(data, status = 200, diag = null) {
+    const headers = new Headers(CORS_HEADERS);
+
+    if (diag) {
+        headers.set("X-Request-Id", diag.request_id);
+
+        const timing = Object.entries(diag.steps)
+            .map(([name, duration]) => {
+                return `${name};dur=${duration}`;
+            })
+            .join(", ");
+
+        if (timing) {
+            headers.set("Server-Timing", timing);
+        }
+
+        logDiagnostics(diag, status);
+    }
+
     return new Response(JSON.stringify(data), {
         status,
-        headers: CORS_HEADERS
+        headers
     });
 }
+
+/* =========================================================
+   HELPERS
+========================================================= */
 
 function getUserId(request, url) {
     return (
@@ -35,12 +125,15 @@ async function readBody(request) {
 
 function normalizeNumber(value) {
     const number = Number(value);
+
     if (!Number.isFinite(number)) return 0;
+
     return Math.max(0, Math.floor(number));
 }
 
 function randomHex(bytes = 32) {
     const array = new Uint8Array(bytes);
+
     crypto.getRandomValues(array);
 
     return Array.from(array)
@@ -50,27 +143,39 @@ function randomHex(bytes = 32) {
 
 function randomPairingCode() {
     const array = new Uint32Array(1);
+
     crypto.getRandomValues(array);
 
-    return String(10000000 + (array[0] % 90000000));
+    return String(
+        10000000 + (array[0] % 90000000)
+    );
 }
 
 async function hash(value) {
     const data = new TextEncoder().encode(value);
-    const digest = await crypto.subtle.digest("SHA-256", data);
+
+    const digest = await crypto.subtle.digest(
+        "SHA-256",
+        data
+    );
 
     return Array.from(new Uint8Array(digest))
         .map(value => value.toString(16).padStart(2, "0"))
         .join("");
 }
 
-async function createPairingCode(env, userId) {
+/* =========================================================
+   PAIRING
+========================================================= */
+
+async function createPairingCode(env, userId, diag = null) {
     for (let attempt = 0; attempt < 5; attempt++) {
         const code = randomPairingCode();
+
         const codeHash = await hash(code);
 
         try {
-            await env.DB.prepare(`
+            const operation = () => env.DB.prepare(`
                 INSERT INTO pairing_codes (
                     code_hash,
                     user_id,
@@ -78,8 +183,22 @@ async function createPairingCode(env, userId) {
                 )
                 VALUES (?, ?, unixepoch() + ?)
             `)
-            .bind(codeHash, userId, PAIRING_LIFETIME)
+            .bind(
+                codeHash,
+                userId,
+                PAIRING_LIFETIME
+            )
             .run();
+
+            if (diag) {
+                await timed(
+                    diag,
+                    "pairing_insert",
+                    operation
+                );
+            } else {
+                await operation();
+            }
 
             return {
                 code,
@@ -93,32 +212,39 @@ async function createPairingCode(env, userId) {
     throw new Error("Could not generate pairing code");
 }
 
-/*
- * Authentication
- *
- * Важливо:
- * Прибрано синхронний UPDATE last_used з кожного запиту.
- * Це зменшує кількість операцій запису в D1.
- * Перевірка токена та ідентифікація пристрою залишаються.
- */
-async function authenticate(request, env) {
-    const authorization = request.headers.get("Authorization") || "";
-    const match = authorization.match(/^Bearer\s+(.+)$/i);
+/* =========================================================
+   AUTHENTICATION
+========================================================= */
+
+async function authenticate(request, env, diag = null) {
+    const authorization =
+        request.headers.get("Authorization") || "";
+
+    const match = authorization.match(
+        /^Bearer\s+(.+)$/i
+    );
 
     if (!match) return null;
 
     const token = match[1].trim();
+
     if (!token) return null;
 
-    const tokenHash = await hash(token);
+    const operation = async () => {
+        const tokenHash = await hash(token);
 
-    const device = await env.DB.prepare(`
-        SELECT id, user_id, device_name
-        FROM device_tokens
-        WHERE token_hash = ?
-    `)
-    .bind(tokenHash)
-    .first();
+        return await env.DB.prepare(`
+            SELECT id, user_id, device_name
+            FROM device_tokens
+            WHERE token_hash = ?
+        `)
+        .bind(tokenHash)
+        .first();
+    };
+
+    const device = diag
+        ? await timed(diag, "auth_db", operation)
+        : await operation();
 
     if (!device) return null;
 
@@ -129,11 +255,17 @@ async function authenticate(request, env) {
     };
 }
 
-async function resolveUser(request, env, url) {
-    const authorization = request.headers.get("Authorization");
+async function resolveUser(request, env, url, diag = null) {
+    const authorization =
+        request.headers.get("Authorization");
 
     if (authorization) {
-        const device = await authenticate(request, env);
+        const device = await authenticate(
+            request,
+            env,
+            diag
+        );
+
         return device ? device.user_id : null;
     }
 
@@ -141,20 +273,31 @@ async function resolveUser(request, env, url) {
     return getUserId(request, url) || null;
 }
 
-async function registerUser(env, body) {
+/* =========================================================
+   REGISTER
+========================================================= */
+
+async function registerUser(env, body, diag = null) {
     const userId = crypto.randomUUID();
+
     const token = randomHex(32);
+
     const tokenHash = await hash(token);
 
     const deviceName = String(
         body.device_name || "Перший пристрій"
-    ).trim().slice(0, 100);
+    )
+    .trim()
+    .slice(0, 100);
 
-    await env.DB.batch([
+    const batchOperation = () => env.DB.batch([
         env.DB.prepare(`
             INSERT INTO users (id, token_hash)
             VALUES (?, ?)
-        `).bind(userId, tokenHash),
+        `).bind(
+            userId,
+            tokenHash
+        ),
 
         env.DB.prepare(`
             INSERT INTO device_tokens (
@@ -172,7 +315,21 @@ async function registerUser(env, body) {
         )
     ]);
 
-    const pairing = await createPairingCode(env, userId);
+    if (diag) {
+        await timed(
+            diag,
+            "register_db_batch",
+            batchOperation
+        );
+    } else {
+        await batchOperation();
+    }
+
+    const pairing = await createPairingCode(
+        env,
+        userId,
+        diag
+    );
 
     return {
         success: true,
@@ -185,21 +342,25 @@ async function registerUser(env, body) {
     };
 }
 
-async function pairDevice(env, body) {
+/* =========================================================
+   PAIR DEVICE
+========================================================= */
+
+async function pairDevice(env, body, diag = null) {
     const code = String(body.code || "").trim();
 
     if (!/^\d{8}$/.test(code)) {
         return response({
             success: false,
             error: "Invalid pairing code"
-        }, 400);
+        }, 400, diag);
     }
 
     const codeHash = await hash(code);
+
     const now = Math.floor(Date.now() / 1000);
 
-    // Код можна використати лише один раз.
-    const pairing = await env.DB.prepare(`
+    const pairingOperation = () => env.DB.prepare(`
         UPDATE pairing_codes
         SET used_at = ?
         WHERE code_hash = ?
@@ -207,25 +368,41 @@ async function pairDevice(env, body) {
           AND expires_at > ?
         RETURNING user_id
     `)
-    .bind(now, codeHash, now)
+    .bind(
+        now,
+        codeHash,
+        now
+    )
     .first();
+
+    const pairing = diag
+        ? await timed(
+            diag,
+            "pairing_lookup",
+            pairingOperation
+        )
+        : await pairingOperation();
 
     if (!pairing) {
         return response({
             success: false,
             error: "Pairing code is invalid, expired or already used"
-        }, 400);
+        }, 400, diag);
     }
 
     const token = randomHex(32);
+
     const tokenHash = await hash(token);
+
     const deviceId = crypto.randomUUID();
 
     const deviceName = String(
         body.device_name || "Новий пристрій"
-    ).trim().slice(0, 100);
+    )
+    .trim()
+    .slice(0, 100);
 
-    await env.DB.prepare(`
+    const insertOperation = () => env.DB.prepare(`
         INSERT INTO device_tokens (
             id,
             user_id,
@@ -242,6 +419,16 @@ async function pairDevice(env, body) {
     )
     .run();
 
+    if (diag) {
+        await timed(
+            diag,
+            "pairing_device_insert",
+            insertOperation
+        );
+    } else {
+        await insertOperation();
+    }
+
     return response({
         success: true,
         user_id: pairing.user_id,
@@ -249,33 +436,57 @@ async function pairDevice(env, body) {
         token,
         device_name: deviceName,
         message: "Device paired successfully"
-    });
+    }, 200, diag);
 }
+
+/* =========================================================
+   WORKER
+========================================================= */
 
 export default {
     async fetch(request, env) {
         const url = new URL(request.url);
+
         const path = url.pathname.replace(/\/+$/, "") || "/";
+
         const method = request.method;
 
+        const diag = createDiagnostics(request, path);
+
+        const reply = (data, status = 200) => {
+            return response(data, status, diag);
+        };
+
         if (method === "OPTIONS") {
+            const headers = new Headers(CORS_HEADERS);
+
+            headers.set(
+                "X-Request-Id",
+                diag.request_id
+            );
+
+            logDiagnostics(diag, 204);
+
             return new Response(null, {
                 status: 204,
-                headers: CORS_HEADERS
+                headers
             });
         }
 
         try {
             if (!env.DB) {
-                return response({
+                return reply({
                     success: false,
                     error: "D1 database binding DB is missing"
                 }, 500);
             }
 
-            // API HOME
+            /* =============================================
+               API HOME
+            ============================================= */
+
             if (path === "/" && method === "GET") {
-                return response({
+                return reply({
                     success: true,
                     name: "Lampa Sync API",
                     version: VERSION,
@@ -292,14 +503,21 @@ export default {
                 });
             }
 
-            // API STATUS
+            /* =============================================
+               API STATUS
+            ============================================= */
+
             if (
                 (path === "/api/status" || path === "/health") &&
                 method === "GET"
             ) {
-                await env.DB.prepare("SELECT 1").first();
+                await timed(
+                    diag,
+                    "status_db",
+                    () => env.DB.prepare("SELECT 1").first()
+                );
 
-                return response({
+                return reply({
                     success: true,
                     name: "Lampa Sync API",
                     version: VERSION,
@@ -308,50 +526,94 @@ export default {
                 });
             }
 
-            // REGISTER USER
-            if (path === "/api/register" && method === "POST") {
-                const body = await readBody(request);
+            /* =============================================
+               REGISTER USER
+            ============================================= */
+
+            if (
+                path === "/api/register" &&
+                method === "POST"
+            ) {
+                const body = await timed(
+                    diag,
+                    "body_read",
+                    () => readBody(request)
+                );
 
                 if (!body || typeof body !== "object") {
-                    return response({
+                    return reply({
                         success: false,
                         error: "Invalid JSON body"
                     }, 400);
                 }
 
-                return response(await registerUser(env, body));
+                const result = await registerUser(
+                    env,
+                    body,
+                    diag
+                );
+
+                return reply(result);
             }
 
-            // PAIR DEVICE
-            if (path === "/api/pair" && method === "POST") {
-                const body = await readBody(request);
+            /* =============================================
+               PAIR DEVICE
+            ============================================= */
+
+            if (
+                path === "/api/pair" &&
+                method === "POST"
+            ) {
+                const body = await timed(
+                    diag,
+                    "body_read",
+                    () => readBody(request)
+                );
 
                 if (!body || typeof body !== "object") {
-                    return response({
+                    return reply({
                         success: false,
                         error: "Invalid JSON body"
                     }, 400);
                 }
 
-                return await pairDevice(env, body);
+                return await pairDevice(
+                    env,
+                    body,
+                    diag
+                );
             }
 
-            // AUTHENTICATED ROUTES
+            /* =============================================
+               AUTHENTICATED ROUTES
+            ============================================= */
+
             if (
                 path === "/api/me" ||
                 path === "/api/pairing-code"
             ) {
-                const device = await authenticate(request, env);
+                const device = await timed(
+                    diag,
+                    "authentication",
+                    () => authenticate(
+                        request,
+                        env,
+                        diag
+                    )
+                );
 
                 if (!device) {
-                    return response({
+                    return reply({
                         success: false,
                         error: "Unauthorized"
                     }, 401);
                 }
 
-                if (path === "/api/me" && method === "GET") {
-                    return response({
+                if (
+                    path === "/api/me" &&
+                    method === "GET"
+                ) {
+                    return reply({
                         success: true,
                         user_id: device.user_id,
                         device_id: device.device_id,
@@ -365,10 +627,11 @@ export default {
                 ) {
                     const pairing = await createPairingCode(
                         env,
-                        device.user_id
+                        device.user_id,
+                        diag
                     );
 
-                    return response({
+                    return reply({
                         success: true,
                         pairing_code: pairing.code,
                         expires_in: pairing.expires_in
@@ -376,64 +639,110 @@ export default {
                 }
             }
 
-            // GET WATCH HISTORY
+            /* =============================================
+               GET WATCH HISTORY
+            ============================================= */
+
             if (
-                (path === "/history" || path === "/api/history") &&
+                (
+                    path === "/history" ||
+                    path === "/api/history"
+                ) &&
                 method === "GET"
             ) {
-                const userId = await resolveUser(request, env, url);
+                const userId = await timed(
+                    diag,
+                    "user_resolution",
+                    () => resolveUser(
+                        request,
+                        env,
+                        url,
+                        diag
+                    )
+                );
 
                 if (!userId) {
-                    return response({
+                    return reply({
                         success: false,
                         error: "Unauthorized or user_id is required"
                     }, 401);
                 }
 
-                const result = await env.DB.prepare(`
-                    SELECT
-                        id,
-                        user_id,
-                        movie_id,
-                        movie_type,
-                        title,
-                        time,
-                        duration,
-                        updated_at
-                    FROM watch_history
-                    WHERE user_id = ?
-                    ORDER BY updated_at DESC
-                `)
-                .bind(userId)
-                .all();
+                const result = await timed(
+                    diag,
+                    "history_db",
+                    () => env.DB.prepare(`
+                        SELECT
+                            id,
+                            user_id,
+                            movie_id,
+                            movie_type,
+                            title,
+                            time,
+                            duration,
+                            updated_at
+                        FROM watch_history
+                        WHERE user_id = ?
+                        ORDER BY updated_at DESC
+                    `)
+                    .bind(userId)
+                    .all()
+                );
 
-                return response({
+                const history = result.results || [];
+
+                diag.steps.history_count = history.length;
+
+                return reply({
                     success: true,
-                    count: result.results?.length || 0,
-                    history: result.results || []
+                    count: history.length,
+                    history
                 });
             }
 
-            // ADD OR UPDATE WATCH HISTORY
+            /* =============================================
+               ADD OR UPDATE WATCH HISTORY
+            ============================================= */
+
             if (
-                (path === "/history" || path === "/api/history") &&
-                (method === "POST" || method === "PUT")
+                (
+                    path === "/history" ||
+                    path === "/api/history"
+                ) &&
+                (
+                    method === "POST" ||
+                    method === "PUT"
+                )
             ) {
-                const body = await readBody(request);
+                const body = await timed(
+                    diag,
+                    "body_read",
+                    () => readBody(request)
+                );
 
                 if (!body || typeof body !== "object") {
-                    return response({
+                    return reply({
                         success: false,
                         error: "Invalid JSON body"
                     }, 400);
                 }
 
-                const authorization = request.headers.get("Authorization");
+                const authorization =
+                    request.headers.get("Authorization");
 
                 let userId;
 
                 if (authorization) {
-                    const device = await authenticate(request, env);
+                    const device = await timed(
+                        diag,
+                        "authentication",
+                        () => authenticate(
+                            request,
+                            env,
+                            diag
+                        )
+                    );
+
                     userId = device?.user_id;
                 } else {
                     userId = String(
@@ -443,10 +752,12 @@ export default {
                     ).trim();
                 }
 
-                const movieId = String(body.movie_id || "").trim();
+                const movieId = String(
+                    body.movie_id || ""
+                ).trim();
 
                 if (!userId || !movieId) {
-                    return response({
+                    return reply({
                         success: false,
                         error: "Authorized device and movie_id are required"
                     }, 400);
@@ -465,42 +776,47 @@ export default {
                     : null;
 
                 const time = normalizeNumber(body.time);
+
                 const duration = normalizeNumber(body.duration);
 
-                await env.DB.prepare(`
-                    INSERT INTO watch_history (
+                await timed(
+                    diag,
+                    "history_write_db",
+                    () => env.DB.prepare(`
+                        INSERT INTO watch_history (
+                            id,
+                            user_id,
+                            movie_id,
+                            movie_type,
+                            title,
+                            time,
+                            duration,
+                            updated_at
+                        )
+                        VALUES (?, ?, ?, ?, ?, ?, ?, unixepoch())
+
+                        ON CONFLICT(id) DO UPDATE SET
+                            user_id = excluded.user_id,
+                            movie_id = excluded.movie_id,
+                            movie_type = excluded.movie_type,
+                            title = excluded.title,
+                            time = excluded.time,
+                            duration = excluded.duration,
+                            updated_at = unixepoch()
+                    `)
+                    .bind(
                         id,
-                        user_id,
-                        movie_id,
-                        movie_type,
+                        userId,
+                        movieId,
+                        movieType,
                         title,
                         time,
-                        duration,
-                        updated_at
+                        duration
                     )
-                    VALUES (?, ?, ?, ?, ?, ?, ?, unixepoch())
+                    .run()
+                );
 
-                    ON CONFLICT(id) DO UPDATE SET
-                        user_id = excluded.user_id,
-                        movie_id = excluded.movie_id,
-                        movie_type = excluded.movie_type,
-                        title = excluded.title,
-                        time = excluded.time,
-                        duration = excluded.duration,
-                        updated_at = unixepoch()
-                `)
-                .bind(
-                    id,
-                    userId,
-                    movieId,
-                    movieType,
-                    title,
-                    time,
-                    duration
-                )
-                .run();
-
-                return response({
+                return reply({
                     success: true,
                     message: "History saved",
                     id,
@@ -511,17 +827,34 @@ export default {
                 });
             }
 
-            // DELETE ONE HISTORY ENTRY
+            /* =============================================
+               DELETE ONE HISTORY ENTRY
+            ============================================= */
+
             if (
-                (path === "/history" || path === "/api/history") &&
+                (
+                    path === "/history" ||
+                    path === "/api/history"
+                ) &&
                 method === "DELETE"
             ) {
-                const userId = await resolveUser(request, env, url);
+                const userId = await timed(
+                    diag,
+                    "user_resolution",
+                    () => resolveUser(
+                        request,
+                        env,
+                        url,
+                        diag
+                    )
+                );
+
                 const movieId = url.searchParams.get("movie_id");
+
                 const id = url.searchParams.get("id");
 
                 if (!userId || (!movieId && !id)) {
-                    return response({
+                    return reply({
                         success: false,
                         error: "user_id and movie_id or id are required"
                     }, 400);
@@ -530,28 +863,39 @@ export default {
                 let result;
 
                 if (id) {
-                    result = await env.DB.prepare(`
-                        DELETE FROM watch_history
-                        WHERE user_id = ? AND id = ?
-                    `)
-                    .bind(userId, id)
-                    .run();
+                    result = await timed(
+                        diag,
+                        "history_delete_db",
+                        () => env.DB.prepare(`
+                            DELETE FROM watch_history
+                            WHERE user_id = ? AND id = ?
+                        `)
+                        .bind(userId, id)
+                        .run()
+                    );
                 } else {
-                    result = await env.DB.prepare(`
-                        DELETE FROM watch_history
-                        WHERE user_id = ? AND movie_id = ?
-                    `)
-                    .bind(userId, movieId)
-                    .run();
+                    result = await timed(
+                        diag,
+                        "history_delete_db",
+                        () => env.DB.prepare(`
+                            DELETE FROM watch_history
+                            WHERE user_id = ? AND movie_id = ?
+                        `)
+                        .bind(userId, movieId)
+                        .run()
+                    );
                 }
 
-                return response({
+                return reply({
                     success: true,
                     deleted: result.meta?.changes || 0
                 });
             }
 
-            // CLEAR HISTORY
+            /* =============================================
+               CLEAR HISTORY
+            ============================================= */
+
             if (
                 (
                     path === "/history/clear" ||
@@ -559,13 +903,28 @@ export default {
                 ) &&
                 method === "POST"
             ) {
-                const body = await readBody(request);
-                const authorization = request.headers.get("Authorization");
+                const body = await timed(
+                    diag,
+                    "body_read",
+                    () => readBody(request)
+                );
+
+                const authorization =
+                    request.headers.get("Authorization");
 
                 let userId;
 
                 if (authorization) {
-                    const device = await authenticate(request, env);
+                    const device = await timed(
+                        diag,
+                        "authentication",
+                        () => authenticate(
+                            request,
+                            env,
+                            diag
+                        )
+                    );
+
                     userId = device?.user_id;
                 } else {
                     userId = String(
@@ -576,27 +935,35 @@ export default {
                 }
 
                 if (!userId) {
-                    return response({
+                    return reply({
                         success: false,
                         error: "Unauthorized or user_id is required"
                     }, 401);
                 }
 
-                const result = await env.DB.prepare(`
-                    DELETE FROM watch_history
-                    WHERE user_id = ?
-                `)
-                .bind(userId)
-                .run();
+                const result = await timed(
+                    diag,
+                    "history_clear_db",
+                    () => env.DB.prepare(`
+                        DELETE FROM watch_history
+                        WHERE user_id = ?
+                    `)
+                    .bind(userId)
+                    .run()
+                );
 
-                return response({
+                return reply({
                     success: true,
                     message: "History cleared",
                     deleted: result.meta?.changes || 0
                 });
             }
 
-            return response({
+            /* =============================================
+               ROUTE NOT FOUND
+            ============================================= */
+
+            return reply({
                 success: false,
                 error: "Route not found",
                 path,
@@ -604,10 +971,17 @@ export default {
             }, 404);
 
         } catch (error) {
+            logDiagnostics(
+                diag,
+                500,
+                error
+            );
+
             return response({
                 success: false,
-                error: error.message || "Internal server error"
-            }, 500);
+                error: error.message || "Internal server error",
+                request_id: diag.request_id
+            }, 500, diag);
         }
     }
 };

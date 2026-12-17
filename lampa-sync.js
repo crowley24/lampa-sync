@@ -1,8 +1,8 @@
-
 /**
- * Lampa Sync 1.3.2 Compact
+ * Lampa Sync 1.3.3 Compact
  * Cross-device Watch History
  * Timeline Hash Restore
+ * TV Episode ID Parsing
  * Priority Save Queue
  * Safe Active Save Updates
  * Abort GET on Local Save
@@ -12,12 +12,12 @@
 (function () {
 'use strict';
 
-if (window.lampa_sync_plugin_132) return;
-window.lampa_sync_plugin_132 = true;
+if (window.lampa_sync_plugin_133) return;
+window.lampa_sync_plugin_133 = true;
 
 var API = 'https://lampa-sync-api.unclezhenya24.workers.dev';
 var COMPONENT = 'lampa_sync';
-var VERSION = '1.3.2';
+var VERSION = '1.3.3';
 
 var KEYS = {
     token: 'lampa_sync_token',
@@ -487,7 +487,103 @@ function getMovieType(card, fallback) {
 
     if (fallback === 'tv' || fallback === 'movie') return fallback;
 
-    return /(^|_)tv_/.test(String(card)) ? 'tv' : 'movie';
+    var value = String(card || '');
+
+    if (/^(tv[-_]|tv_)/i.test(value)) return 'tv';
+
+    return /(^|_)tv_/.test(value) ? 'tv' : 'movie';
+}
+
+/*
+ * Отримує сезон та епізод.
+ * Основне джерело — road.season / road.episode.
+ * Якщо їх немає, розбираємо road.id:
+ * tv-1408-s1e1
+ *
+ * Не використовуємо last_episode_to_air,
+ * оскільки це останній епізод серіалу, а не поточний.
+ */
+function getEpisodeData(road) {
+    road = road || {};
+
+    var season = Number(road.season) || 0;
+    var episode = Number(road.episode) || 0;
+
+    var sources = [
+        road.id,
+        road.card
+    ];
+
+    for (var i = 0; i < sources.length; i++) {
+        if (season && episode) break;
+
+        var value = String(sources[i] || '');
+
+        if (!value) continue;
+
+        var match = value.match(
+            /(?:^|[-_])s(\d+)e(\d+)(?:[-_]|$)/i
+        );
+
+        if (match) {
+            season = season || Number(match[1]);
+            episode = episode || Number(match[2]);
+        }
+
+        var parsed = parseMovieId(value);
+
+        season = season || parsed.season;
+        episode = episode || parsed.episode;
+    }
+
+    return {
+        season: season,
+        episode: episode
+    };
+}
+
+function getTimelineCardId(road, card) {
+    road = road || {};
+    card = card || {};
+
+    var values = [
+        road.card,
+        road.id
+    ];
+
+    for (var i = 0; i < values.length; i++) {
+        var value = String(values[i] || '');
+
+        if (!value) continue;
+
+        var tvMatch = value.match(
+            /^tv[-_](\d+)(?:[-_]s\d+e\d+)?$/i
+        );
+
+        if (tvMatch) return 'tv_' + tvMatch[1];
+
+        var movieMatch = value.match(
+            /^movie[-_](\d+)(?:[-_]s\d+e\d+)?$/i
+        );
+
+        if (movieMatch) return 'movie_' + movieMatch[1];
+
+        var parsed = parseMovieId(value);
+
+        if (parsed.card && parsed.card !== value) {
+            return parsed.card;
+        }
+
+        if (/^(tv|movie)_\d+$/i.test(value)) {
+            return value;
+        }
+    }
+
+    if (card && card.id) {
+        return getMovieType(card) + '_' + String(card.id);
+    }
+
+    return '';
 }
 
 function parseMovieId(value) {
@@ -508,19 +604,18 @@ function parseMovieId(value) {
 
 /*
  * Формує ID фільму або епізоду.
- * Якщо Timeline.link повертає сезон та епізод у card,
- * вони також витягуються з ID.
+ * Підтримує road.id формату tv-1408-s1e1.
  */
 function makeMovieId(road) {
     road = road || {};
 
     var card = getCurrentCard() || {};
-    var id = road.card ? String(road.card) : '';
+    var episodeData = getEpisodeData(road);
 
-    var parsedId = parseMovieId(id);
-    var season = Number(road.season) || parsedId.season || 0;
-    var episode = Number(road.episode) || parsedId.episode || 0;
+    var season = episodeData.season;
+    var episode = episodeData.episode;
 
+    var id = getTimelineCardId(road, card);
     var linked = null;
 
     try {
@@ -541,34 +636,42 @@ function makeMovieId(road) {
                     ? String(linked.card)
                     : '';
 
-                var parsedLinked = parseMovieId(linkedId);
+                var linkedParsed = parseMovieId(linkedId);
 
                 if (!id && linkedId) {
-                    id = linkedId;
+                    id = getTimelineCardId(
+                        { card: linkedId },
+                        card
+                    );
                 }
 
                 season = season ||
                     Number(linked.season) ||
-                    parsedLinked.season ||
+                    linkedParsed.season ||
                     0;
 
                 episode = episode ||
                     Number(linked.episode) ||
-                    parsedLinked.episode ||
+                    linkedParsed.episode ||
                     0;
+
+                if (!season || !episode) {
+                    var linkedEpisode = getEpisodeData({
+                        id: linkedId
+                    });
+
+                    season = season || linkedEpisode.season;
+                    episode = episode || linkedEpisode.episode;
+                }
             }
         }
     } catch (e) {
         console.warn('[Lampa Sync] Timeline.link error:', e);
     }
 
-    if (!id && card && card.id) {
-        id = getMovieType(card) + '_' + String(card.id);
-    }
-
     if (!id) return '';
 
-    parsedId = parseMovieId(id);
+    var parsedId = parseMovieId(id);
 
     if (parsedId.season && parsedId.episode) {
         return id;
@@ -578,7 +681,7 @@ function makeMovieId(road) {
         return parsedId.card + ':s' + season + ':e' + episode;
     }
 
-    return id;
+    return parsedId.card || id;
 }
 
 function makeTimelineHash(item, parsed) {
@@ -1150,16 +1253,19 @@ function saveTimeline(event) {
     var road = data.road;
     var card = getCurrentCard();
 
+    var episodeData = getEpisodeData(road);
+    var s = episodeData.season;
+    var e = episodeData.episode;
+
+    var roadId = String(road.id || road.card || '');
+
     var type = getMovieType(
-        road.card,
+        roadId,
         getMovieType(card)
     );
 
-    var s = Number(road.season) || 0;
-    var e = Number(road.episode) || 0;
-
     if (type === 'tv' && (!s || !e)) {
-        var dKey = String(road.card || card.id || 'unknown');
+        var dKey = String(road.card || road.id || card.id || 'unknown');
 
         if (!tvMetadataDiagnosticSeen[dKey]) {
             tvMetadataDiagnosticSeen[dKey] = true;
@@ -1239,10 +1345,7 @@ function saveTimeline(event) {
 
     var payload = {
         movie_id: movieId,
-        movie_type: getMovieType(
-            road.card || card,
-            getMovieType(card)
-        ),
+        movie_type: type,
         title: originalTitle,
         time: time,
         duration: duration
@@ -1251,6 +1354,9 @@ function saveTimeline(event) {
     writeDiagnostic('TIMELINE SAVE START', {
         movie_id: movieId,
         movie_type: payload.movie_type,
+        season: s || null,
+        episode: e || null,
+        source_id: road.id || null,
         time: time,
         duration: duration,
         title: originalTitle

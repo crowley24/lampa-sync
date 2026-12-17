@@ -1,20 +1,20 @@
 
 /**
- * Lampa Sync 1.3.4
- * Compact Cross-device Watch History
- * Just+ Player Selected Playlist Episode Detection
+ * Lampa Sync 1.3.5 Compact
+ * Cross-device Watch History
+ * Just+ Player Selected Episode Detection
  * Timeline Hash Restore
  * Priority Save Queue / Retry / Diagnostics
  */
 (function () {
 'use strict';
 
-if (window.lampa_sync_plugin_134) return;
-window.lampa_sync_plugin_134 = true;
+if (window.lampa_sync_plugin_135) return;
+window.lampa_sync_plugin_135 = true;
 
 var API = 'https://lampa-sync-api.unclezhenya24.workers.dev';
 var COMPONENT = 'lampa_sync';
-var VERSION = '1.3.4';
+var VERSION = '1.3.5';
 
 var KEYS = {
     token: 'lampa_sync_token',
@@ -124,14 +124,13 @@ function safeStringify(value) {
 }
 
 function writeDiagnostic(name, details) {
-    var previous = String(readStorage(KEYS.diagnosticData, '') || '');
     var entry = '[' + new Date().toISOString() + ']\nEVENT: ' +
         name + '\n' + safeStringify(details || {}) + '\n\n';
 
     writeStorage(KEYS.diagnosticData, (
         'LAMPA SYNC ' + VERSION +
         ' DIAGNOSTICS\n============================\n\n' +
-        entry + previous
+        entry + String(readStorage(KEYS.diagnosticData, '') || '')
     ).substring(0, 16000));
 
     console.log('[Lampa Sync] Diagnostic:', name, details || {});
@@ -165,6 +164,26 @@ function getDiagnostic() {
         String(readStorage(KEYS.diagnosticData, '') || '');
 }
 
+function copyDiagnosticFallback(text) {
+    var area = document.createElement('textarea');
+    area.value = text;
+    area.style.cssText =
+        'position:fixed;left:0;top:0;width:100%;height:200px;z-index:999999';
+    document.body.appendChild(area);
+    area.focus();
+    area.select();
+
+    try {
+        notify(document.execCommand('copy')
+            ? 'Діагностику скопійовано'
+            : 'Не вдалося скопіювати діагностику');
+    } catch (e) {
+        notify('Не вдалося скопіювати текст');
+    }
+
+    area.remove();
+}
+
 function copyDiagnostic() {
     var text = getDiagnostic();
 
@@ -177,24 +196,6 @@ function copyDiagnostic() {
     } else {
         copyDiagnosticFallback(text);
     }
-}
-
-function copyDiagnosticFallback(text) {
-    var area = document.createElement('textarea');
-    area.value = text;
-    area.style.cssText = 'position:fixed;left:0;top:0;width:100%;height:200px;z-index:999999';
-    document.body.appendChild(area);
-    area.focus();
-    area.select();
-
-    try {
-        notify(document.execCommand('copy')
-            ? 'Діагностику скопійовано'
-            : 'Не вдалося скопіювати діагностику');
-    } catch (e) {
-        notify('Не вдалося скопіювати текст');
-    }
-    area.remove();
 }
 
 function rememberError(path, method, error, metrics) {
@@ -281,9 +282,11 @@ function fetchJson(url, options, timeout, externalController) {
             var error = new Error('Час очікування відповіді сервера вичерпано');
             error.name = 'TimeoutError';
             error.isTimeout = true;
+
             if (controller) {
                 try { controller.abort(); } catch (e) {}
             }
+
             done(error);
         }, timeout);
 
@@ -314,7 +317,9 @@ function fetchJson(url, options, timeout, externalController) {
                 try {
                     data = JSON.parse(body);
                 } catch (e) {
-                    var parseError = new Error('Некоректна відповідь сервера. HTTP ' + status);
+                    var parseError = new Error(
+                        'Некоректна відповідь сервера. HTTP ' + status
+                    );
                     parseError.httpStatus = status;
                     parseError.requestId = requestId;
                     parseError.serverTiming = timing;
@@ -378,6 +383,7 @@ function request(path, method, body, controller) {
                 : null,
             success: result.data.success
         }, false);
+
         return result.data;
     }).catch(function (error) {
         recordHttpOutcome(path, method, error, null, true);
@@ -388,9 +394,7 @@ function request(path, method, body, controller) {
 function getCurrentCard() {
     try {
         var active = Lampa.Activity.active();
-        if (active) {
-            return active.movie || active.card || active.object || active;
-        }
+        if (active) return active.movie || active.card || active.object || active;
     } catch (e) {}
     return {};
 }
@@ -441,8 +445,7 @@ function parseEpisodeUrl(url) {
 }
 
 /*
- * Just+ Player передає плейлист через Lampa.PlayerPlaylist.get().
- * Використовуємо лише один елемент із selected=true.
+ * Just+ Player: використовуємо тільки один selected=true.
  * Якщо активний елемент не визначено однозначно — не вгадуємо.
  */
 function getPlayerPlaylistEpisode() {
@@ -526,6 +529,18 @@ function writePlaylistDiagnostic(playlist, selectedCount, currentEpisode) {
     }
 }
 
+function parseMovieId(value) {
+    var match = String(value || '').match(/^(.+):s(\d+):e(\d+)$/);
+
+    return match
+        ? {
+            card: match[1],
+            season: Number(match[2]),
+            episode: Number(match[3])
+        }
+        : { card: String(value || ''), season: 0, episode: 0 };
+}
+
 function getEpisodeData(road) {
     road = road || {};
 
@@ -589,17 +604,6 @@ function getTimelineCardId(road, card) {
         : '';
 }
 
-function parseMovieId(value) {
-    var match = String(value || '').match(/^(.+):s(\d+):e(\d+)$/);
-    return match
-        ? {
-            card: match[1],
-            season: Number(match[2]),
-            episode: Number(match[3])
-        }
-        : { card: String(value || ''), season: 0, episode: 0 };
-}
-
 function makeMovieId(road) {
     road = road || {};
 
@@ -608,12 +612,11 @@ function makeMovieId(road) {
     var season = episode.season;
     var number = episode.episode;
     var id = getTimelineCardId(road, card);
-    var linked = null;
 
     try {
-        if (Lampa.Timeline && typeof Lampa.Timeline.link === 'function' &&
-            card && card.id) {
-            linked = Lampa.Timeline.link(
+        if (Lampa.Timeline &&
+            typeof Lampa.Timeline.link === 'function' && card && card.id) {
+            var linked = Lampa.Timeline.link(
                 card,
                 season || undefined,
                 number || undefined
@@ -655,10 +658,10 @@ function makeTimelineHash(item, parsed) {
     if (!item || !item.title) return '';
 
     var title = String(item.title);
-    var isTv = getMovieType(parsed.card, item.movie_type) === 'tv';
 
-    if (isTv) {
+    if (getMovieType(parsed.card, item.movie_type) === 'tv') {
         if (!parsed.season || !parsed.episode) return '';
+
         title = [
             parsed.season,
             parsed.season > 10 ? ':' : '',
@@ -679,6 +682,7 @@ function abortActiveHistory(reason) {
     if (historyAbortForSave) return true;
 
     historyAbortForSave = true;
+
     writeDiagnostic('HISTORY LOAD INTERRUPTED FOR SAVE', {
         movie_id: reason,
         reason: 'new_local_progress',
@@ -846,6 +850,7 @@ function drainSaveQueue() {
         activeSaveSignature = '';
 
         item.attempts = (item.attempts || 0) + 1;
+
         var queued = saveQueue[movieId];
 
         if (!queued) {
@@ -883,10 +888,12 @@ function drainSaveQueue() {
         if (!saveRetryTimer) {
             saveRetryTimer = setTimeout(function () {
                 saveRetryTimer = null;
+
                 writeDiagnostic('SAVE RETRY START', {
                     queued: Object.keys(saveQueue).length,
                     retry_count: saveRetryCount
                 });
+
                 drainSaveQueue();
             }, delay);
         }
@@ -906,7 +913,6 @@ function saveTimeline(event) {
     var episode = getEpisodeData(road);
     var season = episode.season;
     var number = episode.episode;
-
     var roadId = String(road.id || road.card || '');
     var type = getMovieType(roadId, getMovieType(card));
 
@@ -958,6 +964,7 @@ function saveTimeline(event) {
         saveQueue[movieId].signature === signature) return;
 
     var originalTitle = getOriginalTimelineTitle(card);
+
     if (!originalTitle) {
         writeDiagnostic('TIMELINE SAVE SKIPPED', {
             reason: 'original_title_missing',
@@ -1067,6 +1074,7 @@ function applyRemoteItem(item) {
     }
 
     var hash;
+
     try {
         hash = makeTimelineHash(item, parsed);
     } catch (e) {
@@ -1110,10 +1118,12 @@ function applyRemoteItem(item) {
         return makeRestoreResult('restored', 'timeline_updated', item);
     } catch (e) {
         delete remoteHashes[hash];
+
         writeDiagnostic('TIMELINE RESTORE FAILURE', {
             movie_id: movieId,
             error: e.message || String(e)
         });
+
         return makeRestoreResult('error', 'timeline_update_error', item, e);
     }
 }
@@ -1200,7 +1210,10 @@ function loadRemoteHistory(showResult) {
             writeDiagnostic('HISTORY LOAD SUCCESS', lastHistoryRestoreSummary);
 
             if (restored > 0) {
-                notify('Оновлено прогрес: ' + restored + ' із ' + history.length, 'success');
+                notify(
+                    'Оновлено прогрес: ' + restored + ' із ' + history.length,
+                    'success'
+                );
             } else if (historyNotifyOnComplete) {
                 notify(
                     history.length
@@ -1218,30 +1231,40 @@ function loadRemoteHistory(showResult) {
 
             if (historyAbortForSave) {
                 historyLastOutcome = 'preempted';
+
                 writeDiagnostic('HISTORY LOAD PREEMPTED', {
                     reason: 'local_save_priority',
                     error: error.message
                 });
+
                 return false;
             }
 
             if (error.name === 'AbortError') {
                 historyLastOutcome = 'aborted';
+
                 writeDiagnostic('HISTORY LOAD ABORTED', {
                     reason: 'request_aborted',
                     error: error.message
                 });
+
                 return false;
             }
 
             historyLastOutcome = 'failure';
+
             writeDiagnostic('HISTORY LOAD FAILURE', {
                 endpoint: '/api/history',
                 error: error.message,
                 timeout: !!error.isTimeout
             });
 
-            notify('Помилка завантаження історії: ' + error.message, 'error', 10000);
+            notify(
+                'Помилка завантаження історії: ' + error.message,
+                'error',
+                10000
+            );
+
             return false;
         })
         .then(function (ok) {
@@ -1343,8 +1366,13 @@ function verifyToken(showMessage) {
         writeDiagnostic('AUTH FAILURE', { error: error.message });
 
         if (showMessage) {
-            notify('Помилка підключення: ' + error.message, 'error', 10000);
+            notify(
+                'Помилка підключення: ' + error.message,
+                'error',
+                10000
+            );
         }
+
         throw error;
     });
 
@@ -1388,9 +1416,16 @@ function checkServer() {
 
         notify('Сервер доступний: ' + result.duration_ms + ' мс', 'success');
     }).catch(function (error) {
-        if (!error.responseTimeMs) error.responseTimeMs = Date.now() - started;
+        if (!error.responseTimeMs) {
+            error.responseTimeMs = Date.now() - started;
+        }
+
         recordHttpOutcome('/api/status', 'GET', error, null, true);
-        notify('Помилка перевірки сервера: ' + error.message, 'error', 10000);
+        notify(
+            'Помилка перевірки сервера: ' + error.message,
+            'error',
+            10000
+        );
     });
 }
 
@@ -1528,6 +1563,7 @@ function init() {
                     save_running: saveRunning,
                     history_loading: !!historyLoading
                 });
+
                 flushSaveQueueImmediately();
             });
         } catch (e) {}

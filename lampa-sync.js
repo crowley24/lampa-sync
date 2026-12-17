@@ -1,8 +1,9 @@
 /**
- * Lampa Sync 1.3.3 Compact
+ * Lampa Sync 1.3.3 Diagnostic
  * Cross-device Watch History
  * Timeline Hash Restore
  * TV Episode ID Parsing
+ * Just+ Player Playlist Diagnostics
  * Priority Save Queue
  * Safe Active Save Updates
  * Abort GET on Local Save
@@ -17,7 +18,7 @@ window.lampa_sync_plugin_133 = true;
 
 var API = 'https://lampa-sync-api.unclezhenya24.workers.dev';
 var COMPONENT = 'lampa_sync';
-var VERSION = '1.3.3';
+var VERSION = '1.3.3-diagnostic';
 
 var KEYS = {
     token: 'lampa_sync_token',
@@ -72,6 +73,8 @@ var recentErrors = [];
 var lastHistoryRestoreSummary = null;
 var tvMetadataDiagnosticSeen = {};
 
+var playerPlaylistDiagnosticSignature = '';
+
 function notify(message, style, time) {
     if (window.Lampa && Lampa.Noty) {
         Lampa.Noty.show(message, {
@@ -79,6 +82,7 @@ function notify(message, style, time) {
             time: time || 7000
         });
     }
+
     console.log('[Lampa Sync]', message);
 }
 
@@ -123,7 +127,10 @@ function safeStringify(value) {
             if (/token|password|authorization|secret/i.test(k)) {
                 return '[приховано]';
             }
-            return typeof v === 'function' ? '[function]' : v;
+
+            return typeof v === 'function'
+                ? '[function]'
+                : v;
         }, 2);
     } catch (e) {
         return String(value);
@@ -131,9 +138,14 @@ function safeStringify(value) {
 }
 
 function writeDiagnostic(eventName, details) {
-    var prev = String(readStorage(KEYS.diagnosticData, '') || '');
-    var entry = '[' + new Date().toISOString() + ']\nEVENT: ' +
-        eventName + '\n' + safeStringify(details || {}) + '\n\n';
+    var prev = String(
+        readStorage(KEYS.diagnosticData, '') || ''
+    );
+
+    var entry =
+        '[' + new Date().toISOString() + ']\nEVENT: ' +
+        eventName + '\n' +
+        safeStringify(details || {}) + '\n\n';
 
     var full = (
         'LAMPA SYNC ' + VERSION +
@@ -142,7 +154,12 @@ function writeDiagnostic(eventName, details) {
     ).substring(0, 16000);
 
     writeStorage(KEYS.diagnosticData, full);
-    console.log('[Lampa Sync] Diagnostic:', eventName, details || {});
+
+    console.log(
+        '[Lampa Sync] Diagnostic:',
+        eventName,
+        details || {}
+    );
 }
 
 function saveDiagnostic(event, data, road) {
@@ -152,6 +169,128 @@ function saveDiagnostic(event, data, road) {
         current_card: getCurrentCard(),
         event: event
     });
+}
+
+/*
+ * Діагностика списку епізодів Just+ Player.
+ *
+ * Нічого не змінює в плейлисті.
+ * Не змінює поточний прогрес.
+ * Не відправляє запити до API.
+ */
+function diagnosePlayerPlaylist(trigger, road) {
+    var result = {
+        trigger: trigger,
+        available: false,
+        playlist_type: '',
+        count: 0,
+        items: [],
+        road: null,
+        error: null
+    };
+
+    try {
+        if (
+            !Lampa.PlayerPlaylist ||
+            typeof Lampa.PlayerPlaylist.get !== 'function'
+        ) {
+            result.error =
+                'Lampa.PlayerPlaylist.get unavailable';
+        } else {
+            var playlist = Lampa.PlayerPlaylist.get();
+
+            result.available = true;
+
+            result.playlist_type = Array.isArray(playlist)
+                ? 'array'
+                : typeof playlist;
+
+            if (Array.isArray(playlist)) {
+                result.count = playlist.length;
+
+                result.items = playlist.slice(0, 100).map(
+                    function (item, index) {
+                        item = item || {};
+
+                        var url = String(item.url || '');
+                        var urlHash = '';
+
+                        try {
+                            if (
+                                url &&
+                                Lampa.Utils &&
+                                Lampa.Utils.hash
+                            ) {
+                                urlHash = String(
+                                    Lampa.Utils.hash(url)
+                                );
+                            }
+                        } catch (e) {}
+
+                        return {
+                            index: index,
+                            keys: Object.keys(item),
+                            title: item.title || item.name || null,
+                            season: item.season == null
+                                ? null
+                                : item.season,
+                            episode: item.episode == null
+                                ? null
+                                : item.episode,
+                            id: item.id || null,
+                            tmdb_id: item.tmdb_id || null,
+                            imdb_id: item.imdb_id || null,
+                            url_present: !!url,
+                            url_hash: urlHash,
+                            url_preview: url
+                                ? url.split('?')[0].substring(0, 180)
+                                : null
+                        };
+                    }
+                );
+            } else if (
+                playlist &&
+                typeof playlist === 'object'
+            ) {
+                result.keys = Object.keys(playlist);
+
+                if (Array.isArray(playlist.items)) {
+                    result.count = playlist.items.length;
+                    result.items = playlist.items.slice(0, 100);
+                }
+            }
+        }
+    } catch (e) {
+        result.error = e.message || String(e);
+    }
+
+    if (road) {
+        result.road = {
+            keys: Object.keys(road),
+            id: road.id || null,
+            card: road.card || null,
+            season: road.season == null
+                ? null
+                : road.season,
+            episode: road.episode == null
+                ? null
+                : road.episode,
+            time: road.time || 0,
+            duration: road.duration || 0,
+            percent: road.percent || 0
+        };
+    }
+
+    var signature = safeStringify(result);
+
+    if (signature !== playerPlaylistDiagnosticSignature) {
+        playerPlaylistDiagnosticSignature = signature;
+
+        writeDiagnostic(
+            'JUST PLAYER PLAYLIST DIAGNOSTIC',
+            result
+        );
+    }
 }
 
 function rememberError(path, method, error, metrics) {
@@ -165,16 +304,29 @@ function rememberError(path, method, error, metrics) {
         error_name: (error && error.name) || '',
         timeout: !!(error && error.isTimeout),
         aborted: !!(error && error.name === 'AbortError'),
-        response_time_ms: metrics ? metrics.response_time_ms : null,
-        http_status: metrics ? metrics.http_status : null,
-        request_id: metrics ? metrics.request_id : null
+        response_time_ms: metrics
+            ? metrics.response_time_ms
+            : null,
+        http_status: metrics
+            ? metrics.http_status
+            : null,
+        request_id: metrics
+            ? metrics.request_id
+            : null
     });
 
     recentErrors = recentErrors.slice(0, 10);
+
     writeStorage(KEYS.errors, recentErrors);
 }
 
-function recordHttpOutcome(path, method, resOrErr, extra, isError) {
+function recordHttpOutcome(
+    path,
+    method,
+    resOrErr,
+    extra,
+    isError
+) {
     var metrics = {
         path: path,
         method: method,
@@ -185,18 +337,25 @@ function recordHttpOutcome(path, method, resOrErr, extra, isError) {
             ? (resOrErr.httpStatus || null)
             : resOrErr.status,
         request_id: (
-            isError ? resOrErr.requestId : resOrErr.request_id
+            isError
+                ? resOrErr.requestId
+                : resOrErr.request_id
         ) || null,
         server_timing: (
-            isError ? resOrErr.serverTiming : resOrErr.server_timing
+            isError
+                ? resOrErr.serverTiming
+                : resOrErr.server_timing
         ) || null
     };
 
     if (!isError && extra) {
-        for (var k in extra) metrics[k] = extra[k];
+        for (var k in extra) {
+            metrics[k] = extra[k];
+        }
     }
 
     lastRequestMetrics[path] = metrics;
+
     writeStorage(KEYS.metrics, lastRequestMetrics);
 
     if (isError) {
@@ -241,25 +400,40 @@ function getDiagnostic() {
         last_history_restore: lastHistoryRestoreSummary
     };
 
-    var log = String(readStorage(KEYS.diagnosticData, '') || '');
+    var log = String(
+        readStorage(KEYS.diagnosticData, '') || ''
+    );
 
     return 'LAMPA SYNC ' + VERSION +
-        ' — ПОВНА ДІАГНОСТИКА\n============================================\n\n' +
-        'ПОТОЧНИЙ СТАН:\n' + safeStringify(summary) +
-        '\n\nЖУРНАЛ ПОДІЙ:\n============================================\n\n' +
+        ' — ПОВНА ДІАГНОСТИКА\n' +
+        '============================================\n\n' +
+        'ПОТОЧНИЙ СТАН:\n' +
+        safeStringify(summary) +
+        '\n\nЖУРНАЛ ПОДІЙ:\n' +
+        '============================================\n\n' +
         log;
 }
 
 function copyDiagnostic() {
     var text = getDiagnostic();
+
     if (!text) {
-        return notify('Діагностичних даних ще немає', 'default');
+        return notify(
+            'Діагностичних даних ще немає',
+            'default'
+        );
     }
 
-    if (navigator.clipboard && navigator.clipboard.writeText) {
+    if (
+        navigator.clipboard &&
+        navigator.clipboard.writeText
+    ) {
         navigator.clipboard.writeText(text)
             .then(function () {
-                notify('Діагностику скопійовано', 'success');
+                notify(
+                    'Діагностику скопійовано',
+                    'success'
+                );
             })
             .catch(function () {
                 copyDiagnosticFallback(text);
@@ -271,9 +445,12 @@ function copyDiagnostic() {
 
 function copyDiagnosticFallback(text) {
     var area = document.createElement('textarea');
+
     area.value = text;
+
     area.style.cssText =
-        'position:fixed;left:0;top:0;width:100%;height:200px;z-index:999999';
+        'position:fixed;left:0;top:0;width:100%;' +
+        'height:200px;z-index:999999';
 
     document.body.appendChild(area);
     area.focus();
@@ -301,9 +478,11 @@ function fetchJson(url, options, timeout, externalController) {
         var started = Date.now();
 
         var controller = externalController ||
-            (typeof AbortController !== 'undefined'
-                ? new AbortController()
-                : null);
+            (
+                typeof AbortController !== 'undefined'
+                    ? new AbortController()
+                    : null
+            );
 
         if (controller && controller.signal) {
             options.signal = controller.signal;
@@ -328,13 +507,16 @@ function fetchJson(url, options, timeout, externalController) {
 
         function done(err, res) {
             if (finished) return;
+
             finished = true;
             clearTimeout(timer);
 
             if (err) {
                 if (!err.responseTimeMs) {
-                    err.responseTimeMs = Date.now() - started;
+                    err.responseTimeMs =
+                        Date.now() - started;
                 }
+
                 reject(err);
             } else {
                 resolve(res);
@@ -343,8 +525,12 @@ function fetchJson(url, options, timeout, externalController) {
 
         fetch(url, options)
             .then(function (response) {
-                var reqId = response.headers.get('X-Request-Id') || '';
-                var timing = response.headers.get('Server-Timing') || '';
+                var reqId =
+                    response.headers.get('X-Request-Id') || '';
+
+                var timing =
+                    response.headers.get('Server-Timing') || '';
+
                 var status = response.status;
                 var duration = Date.now() - started;
 
@@ -355,26 +541,33 @@ function fetchJson(url, options, timeout, externalController) {
                         data = JSON.parse(text);
                     } catch (e) {
                         var pe = new Error(
-                            'Некоректна відповідь сервера. HTTP ' + status
+                            'Некоректна відповідь сервера. HTTP ' +
+                            status
                         );
 
                         pe.httpStatus = status;
                         pe.requestId = reqId;
                         pe.serverTiming = timing;
                         pe.responseTimeMs = duration;
+
                         throw pe;
                     }
 
                     if (!response.ok || data.success === false) {
                         var re = new Error(
                             'HTTP ' + status + ': ' +
-                            (data.error || data.message || 'Помилка сервера')
+                            (
+                                data.error ||
+                                data.message ||
+                                'Помилка сервера'
+                            )
                         );
 
                         re.httpStatus = status;
                         re.requestId = reqId;
                         re.serverTiming = timing;
                         re.responseTimeMs = duration;
+
                         throw re;
                     }
 
@@ -400,7 +593,9 @@ function request(path, method, body, controller) {
     method = method || 'GET';
 
     if (!getToken()) {
-        return Promise.reject(new Error('Токен не введено'));
+        return Promise.reject(
+            new Error('Токен не введено')
+        );
     }
 
     var opts = {
@@ -412,12 +607,16 @@ function request(path, method, body, controller) {
         cache: 'no-store'
     };
 
-    if (body) opts.body = JSON.stringify(body);
+    if (body) {
+        opts.body = JSON.stringify(body);
+    }
 
     return fetchJson(
         API + path,
         opts,
-        method === 'POST' ? POST_TIMEOUT : GET_TIMEOUT,
+        method === 'POST'
+            ? POST_TIMEOUT
+            : GET_TIMEOUT,
         controller
     )
         .then(function (res) {
@@ -431,7 +630,14 @@ function request(path, method, body, controller) {
             return res.data;
         })
         .catch(function (err) {
-            recordHttpOutcome(path, method, err, null, true);
+            recordHttpOutcome(
+                path,
+                method,
+                err,
+                null,
+                true
+            );
+
             throw err;
         });
 }
@@ -441,7 +647,12 @@ function getCurrentCard() {
         var active = Lampa.Activity.active();
 
         if (active) {
-            return active.movie || active.card || active.object || active;
+            return (
+                active.movie ||
+                active.card ||
+                active.object ||
+                active
+            );
         }
     } catch (e) {}
 
@@ -452,8 +663,11 @@ function getTitle() {
     var c = getCurrentCard();
 
     return String(
-        c.title || c.name || c.original_title ||
-        c.original_name || 'Перегляд Lampa'
+        c.title ||
+        c.name ||
+        c.original_title ||
+        c.original_name ||
+        'Перегляд Lampa'
     );
 }
 
@@ -462,7 +676,11 @@ function getOriginalTimelineTitle(card) {
 
     if (!card) return '';
 
-    return String(card.original_name || card.original_title || '');
+    return String(
+        card.original_name ||
+        card.original_title ||
+        ''
+    );
 }
 
 function getMovieType(card, fallback) {
@@ -485,24 +703,24 @@ function getMovieType(card, fallback) {
         }
     }
 
-    if (fallback === 'tv' || fallback === 'movie') return fallback;
+    if (
+        fallback === 'tv' ||
+        fallback === 'movie'
+    ) {
+        return fallback;
+    }
 
     var value = String(card || '');
 
-    if (/^(tv[-_]|tv_)/i.test(value)) return 'tv';
+    if (/^(tv[-_]|tv_)/i.test(value)) {
+        return 'tv';
+    }
 
-    return /(^|_)tv_/.test(value) ? 'tv' : 'movie';
+    return /(^|_)tv_/.test(value)
+        ? 'tv'
+        : 'movie';
 }
 
-/*
- * Отримує сезон та епізод.
- * Основне джерело — road.season / road.episode.
- * Якщо їх немає, розбираємо road.id:
- * tv-1408-s1e1
- *
- * Не використовуємо last_episode_to_air,
- * оскільки це останній епізод серіалу, а не поточний.
- */
 function getEpisodeData(road) {
     road = road || {};
 
@@ -560,13 +778,17 @@ function getTimelineCardId(road, card) {
             /^tv[-_](\d+)(?:[-_]s\d+e\d+)?$/i
         );
 
-        if (tvMatch) return 'tv_' + tvMatch[1];
+        if (tvMatch) {
+            return 'tv_' + tvMatch[1];
+        }
 
         var movieMatch = value.match(
             /^movie[-_](\d+)(?:[-_]s\d+e\d+)?$/i
         );
 
-        if (movieMatch) return 'movie_' + movieMatch[1];
+        if (movieMatch) {
+            return 'movie_' + movieMatch[1];
+        }
 
         var parsed = parseMovieId(value);
 
@@ -587,7 +809,9 @@ function getTimelineCardId(road, card) {
 }
 
 function parseMovieId(value) {
-    var m = String(value || '').match(/^(.+):s(\d+):e(\d+)$/);
+    var m = String(value || '').match(
+        /^(.+):s(\d+):e(\d+)$/
+    );
 
     return m
         ? {
@@ -602,10 +826,6 @@ function parseMovieId(value) {
         };
 }
 
-/*
- * Формує ID фільму або епізоду.
- * Підтримує road.id формату tv-1408-s1e1.
- */
 function makeMovieId(road) {
     road = road || {};
 
@@ -660,13 +880,19 @@ function makeMovieId(road) {
                         id: linkedId
                     });
 
-                    season = season || linkedEpisode.season;
-                    episode = episode || linkedEpisode.episode;
+                    season = season ||
+                        linkedEpisode.season;
+
+                    episode = episode ||
+                        linkedEpisode.episode;
                 }
             }
         }
     } catch (e) {
-        console.warn('[Lampa Sync] Timeline.link error:', e);
+        console.warn(
+            '[Lampa Sync] Timeline.link error:',
+            e
+        );
     }
 
     if (!id) return '';
@@ -678,7 +904,11 @@ function makeMovieId(road) {
     }
 
     if (season > 0 && episode > 0) {
-        return parsedId.card + ':s' + season + ':e' + episode;
+        return (
+            parsedId.card +
+            ':s' + season +
+            ':e' + episode
+        );
     }
 
     return parsedId.card || id;
@@ -688,11 +918,18 @@ function makeTimelineHash(item, parsed) {
     if (!item || !item.title) return '';
 
     var title = String(item.title);
-    var isTv = getMovieType(parsed.card, item.movie_type) === 'tv';
+
+    var isTv = getMovieType(
+        parsed.card,
+        item.movie_type
+    ) === 'tv';
+
     var source = title;
 
     if (isTv) {
-        if (!parsed.season || !parsed.episode) return '';
+        if (!parsed.season || !parsed.episode) {
+            return '';
+        }
 
         source = [
             parsed.season,
@@ -702,36 +939,49 @@ function makeTimelineHash(item, parsed) {
         ].join('');
     }
 
-    return String(Lampa.Utils.hash(source) || '');
+    return String(
+        Lampa.Utils.hash(source) || ''
+    );
 }
 
 function abortActiveHistory(reason) {
-    if (!historyLoading || !historyController) return false;
+    if (!historyLoading || !historyController) {
+        return false;
+    }
+
     if (historyAbortForSave) return true;
 
     historyAbortForSave = true;
 
-    writeDiagnostic('HISTORY LOAD INTERRUPTED FOR SAVE', {
-        movie_id: reason,
-        reason: 'new_local_progress',
-        action: 'abort_get'
-    });
+    writeDiagnostic(
+        'HISTORY LOAD INTERRUPTED FOR SAVE',
+        {
+            movie_id: reason,
+            reason: 'new_local_progress',
+            action: 'abort_get'
+        }
+    );
 
     try {
         historyController.abort();
         return true;
     } catch (e) {
-        writeDiagnostic('HISTORY ABORT FAILURE', {
-            movie_id: reason,
-            error: e.message
-        });
+        writeDiagnostic(
+            'HISTORY ABORT FAILURE',
+            {
+                movie_id: reason,
+                error: e.message
+            }
+        );
 
         return false;
     }
 }
 
 function scheduleSaveDrain(delay) {
-    if (saveDrainTimer) clearTimeout(saveDrainTimer);
+    if (saveDrainTimer) {
+        clearTimeout(saveDrainTimer);
+    }
 
     saveDrainTimer = setTimeout(function () {
         saveDrainTimer = null;
@@ -744,7 +994,10 @@ function getRetryDelay(min, max, attempt, capExp) {
         max,
         min * Math.pow(
             2,
-            Math.min(Math.max(attempt - 1, 0), capExp)
+            Math.min(
+                Math.max(attempt - 1, 0),
+                capExp
+            )
         )
     );
 }
@@ -754,10 +1007,13 @@ function flushSaveQueueImmediately() {
         immediateSaveRequested = false;
 
         if (!hasQueuedSaves()) {
-            writeDiagnostic('PLAYER CLOSE — NO QUEUED SAVES', {
-                save_running: saveRunning,
-                history_loading: !!historyLoading
-            });
+            writeDiagnostic(
+                'PLAYER CLOSE — NO QUEUED SAVES',
+                {
+                    save_running: saveRunning,
+                    history_loading: !!historyLoading
+                }
+            );
         }
 
         return;
@@ -765,11 +1021,14 @@ function flushSaveQueueImmediately() {
 
     immediateSaveRequested = true;
 
-    writeDiagnostic('PLAYER CLOSED — IMMEDIATE SAVE', {
-        queued: Object.keys(saveQueue).length,
-        save_running: saveRunning,
-        history_loading: !!historyLoading
-    });
+    writeDiagnostic(
+        'PLAYER CLOSED — IMMEDIATE SAVE',
+        {
+            queued: Object.keys(saveQueue).length,
+            save_running: saveRunning,
+            history_loading: !!historyLoading
+        }
+    );
 
     if (saveRetryTimer) {
         clearTimeout(saveRetryTimer);
@@ -786,14 +1045,17 @@ function flushSaveQueueImmediately() {
         return;
     }
 
-    if (!saveRunning) drainSaveQueue();
+    if (!saveRunning) {
+        drainSaveQueue();
+    }
 }
 
-/*
- * Новіший прогрес того самого епізоду не губиться,
- * навіть якщо попередній POST ще виконується.
- */
-function enqueueSave(movieId, payload, signature, localChangeTime) {
+function enqueueSave(
+    movieId,
+    payload,
+    signature,
+    localChangeTime
+) {
     var prev = saveQueue[movieId];
 
     saveQueue[movieId] = {
@@ -814,13 +1076,18 @@ function enqueueSave(movieId, payload, signature, localChangeTime) {
         time: payload.time,
         duration: payload.duration,
         queue_size: Object.keys(saveQueue).length,
-        active_same_movie: saveRunning && activeSaveId === movieId
+        active_same_movie: (
+            saveRunning &&
+            activeSaveId === movieId
+        )
     });
 
     if (historyLoading) {
         abortActiveHistory(movieId);
     } else if (!saveRetryTimer && !saveRunning) {
-        scheduleSaveDrain(immediateSaveRequested ? 0 : 100);
+        scheduleSaveDrain(
+            immediateSaveRequested ? 0 : 100
+        );
     }
 }
 
@@ -833,11 +1100,15 @@ function drainSaveQueue() {
     }
 
     if (historyLoading) {
-        if (historyAbortForSave && historyController) {
+        if (
+            historyAbortForSave &&
+            historyController
+        ) {
             try {
                 historyController.abort();
             } catch (e) {}
         }
+
         return;
     }
 
@@ -865,6 +1136,7 @@ function drainSaveQueue() {
     saveRunning = true;
     activeSaveId = movieId;
     activeSaveSignature = item.signature;
+
     pendingSaves[movieId] = true;
 
     writeDiagnostic('TIMELINE SAVE ATTEMPT', {
@@ -884,9 +1156,14 @@ function drainSaveQueue() {
             lastSaved[movieId] = item.signature;
 
             lastLocalSaved[movieId] =
-                item.payload.time + '_' + item.payload.duration;
+                item.payload.time +
+                '_' +
+                item.payload.duration;
 
-            if (localChanges[movieId] === item.local_change_time) {
+            if (
+                localChanges[movieId] ===
+                item.local_change_time
+            ) {
                 delete localChanges[movieId];
             }
 
@@ -896,17 +1173,26 @@ function drainSaveQueue() {
 
             saveRetryCount = 0;
 
-            writeDiagnostic('TIMELINE SAVE SUCCESS', {
-                movie_id: movieId,
-                time: item.payload.time,
-                duration: item.payload.duration,
-                remaining_queue: Object.keys(saveQueue).length
-            });
+            writeDiagnostic(
+                'TIMELINE SAVE SUCCESS',
+                {
+                    movie_id: movieId,
+                    time: item.payload.time,
+                    duration: item.payload.duration,
+                    remaining_queue:
+                        Object.keys(saveQueue).length
+                }
+            );
 
-            notify('Прогрес збережено: ' + getTitle(), 'success');
+            notify(
+                'Прогрес збережено: ' + getTitle(),
+                'success'
+            );
 
             if (hasQueuedSaves()) {
-                scheduleSaveDrain(immediateSaveRequested ? 0 : 100);
+                scheduleSaveDrain(
+                    immediateSaveRequested ? 0 : 100
+                );
             } else {
                 immediateSaveRequested = false;
             }
@@ -916,17 +1202,16 @@ function drainSaveQueue() {
             activeSaveId = '';
             activeSaveSignature = '';
 
-            item.attempts = (item.attempts || 0) + 1;
+            item.attempts =
+                (item.attempts || 0) + 1;
 
             var queued = saveQueue[movieId];
 
-            /*
-             * Якщо в черзі вже є новіший прогрес,
-             * старий невдалий запит не перезаписує його.
-             */
             if (!queued) {
                 saveQueue[movieId] = item;
-            } else if (queued.signature === item.signature) {
+            } else if (
+                queued.signature === item.signature
+            ) {
                 queued.attempts = Math.max(
                     queued.attempts || 0,
                     item.attempts
@@ -935,15 +1220,20 @@ function drainSaveQueue() {
 
             pendingSaves[movieId] = true;
 
-            if (!localChanges[movieId] ||
-                localChanges[movieId] < item.local_change_time) {
-                localChanges[movieId] = item.local_change_time || Date.now();
+            if (
+                !localChanges[movieId] ||
+                localChanges[movieId] <
+                    item.local_change_time
+            ) {
+                localChanges[movieId] =
+                    item.local_change_time || Date.now();
             }
 
             saveRetryCount++;
             immediateSaveRequested = false;
 
-            var retryItem = saveQueue[movieId] || item;
+            var retryItem =
+                saveQueue[movieId] || item;
 
             var delay = getRetryDelay(
                 SAVE_RETRY_MIN,
@@ -952,14 +1242,17 @@ function drainSaveQueue() {
                 5
             );
 
-            writeDiagnostic('TIMELINE SAVE FAILURE', {
-                movie_id: movieId,
-                attempt: retryItem.attempts || 1,
-                retry_in_ms: delay,
-                newer_item_preserved: !!queued &&
-                    queued.signature !== item.signature,
-                error: error.message
-            });
+            writeDiagnostic(
+                'TIMELINE SAVE FAILURE',
+                {
+                    movie_id: movieId,
+                    attempt: retryItem.attempts || 1,
+                    retry_in_ms: delay,
+                    newer_item_preserved: !!queued &&
+                        queued.signature !== item.signature,
+                    error: error.message
+                }
+            );
 
             notify(
                 'Не вдалося зберегти прогрес. Повторимо автоматично.',
@@ -968,25 +1261,35 @@ function drainSaveQueue() {
             );
 
             if (!saveRetryTimer) {
-                saveRetryTimer = setTimeout(function () {
-                    saveRetryTimer = null;
+                saveRetryTimer = setTimeout(
+                    function () {
+                        saveRetryTimer = null;
 
-                    writeDiagnostic('SAVE RETRY START', {
-                        queued: Object.keys(saveQueue).length,
-                        retry_count: saveRetryCount
-                    });
+                        writeDiagnostic(
+                            'SAVE RETRY START',
+                            {
+                                queued:
+                                    Object.keys(saveQueue).length,
+                                retry_count: saveRetryCount
+                            }
+                        );
 
-                    drainSaveQueue();
-                }, delay);
+                        drainSaveQueue();
+                    },
+                    delay
+                );
             }
         });
 }
 
 function verifyToken(showMessage) {
     if (connectionCheckPromise) {
-        writeDiagnostic('CONNECTION CHECK ALREADY RUNNING', {
-            action: 'reuse_existing_check'
-        });
+        writeDiagnostic(
+            'CONNECTION CHECK ALREADY RUNNING',
+            {
+                action: 'reuse_existing_check'
+            }
+        );
 
         return connectionCheckPromise;
     }
@@ -997,10 +1300,15 @@ function verifyToken(showMessage) {
         });
 
         if (showMessage) {
-            notify('Введи спільний токен Lampa Sync', 'error');
+            notify(
+                'Введи спільний токен Lampa Sync',
+                'error'
+            );
         }
 
-        return Promise.reject(new Error('Токен не введено'));
+        return Promise.reject(
+            new Error('Токен не введено')
+        );
     }
 
     writeDiagnostic('AUTH START', {
@@ -1022,9 +1330,11 @@ function verifyToken(showMessage) {
                 'success'
             );
 
-            return loadRemoteHistory(true).then(function () {
-                return data;
-            });
+            return loadRemoteHistory(true).then(
+                function () {
+                    return data;
+                }
+            );
         })
         .catch(function (err) {
             writeDiagnostic('AUTH FAILURE', {
@@ -1042,20 +1352,28 @@ function verifyToken(showMessage) {
             throw err;
         });
 
-    connectionCheckPromise = p.finally(function () {
-        connectionCheckPromise = null;
-    });
+    connectionCheckPromise = p.finally(
+        function () {
+            connectionCheckPromise = null;
+        }
+    );
 
     return connectionCheckPromise;
 }
 
 function checkConnection() {
     if (!enabled()) {
-        return notify('Спочатку увімкни синхронізацію', 'error');
+        return notify(
+            'Спочатку увімкни синхронізацію',
+            'error'
+        );
     }
 
     if (!getToken()) {
-        return notify('Спочатку введи спільний токен', 'error');
+        return notify(
+            'Спочатку введи спільний токен',
+            'error'
+        );
     }
 
     if (connectionCheckPromise) {
@@ -1066,6 +1384,7 @@ function checkConnection() {
     }
 
     notify('Перевіряю підключення...', 'default');
+
     verifyToken(true).catch(function () {});
 }
 
@@ -1078,35 +1397,60 @@ function checkServer() {
         timeout_ms: GET_TIMEOUT
     });
 
-    notify('Перевіряю сервер і базу даних...', 'default');
+    notify(
+        'Перевіряю сервер і базу даних...',
+        'default'
+    );
 
     fetchJson(
         API + '/api/status',
-        { method: 'GET', cache: 'no-store' },
+        {
+            method: 'GET',
+            cache: 'no-store'
+        },
         GET_TIMEOUT
     )
         .then(function (res) {
-            recordHttpOutcome('/api/status', 'GET', res, {
-                server_version: res.data.version || null,
-                server_status: res.data.status || null,
-                database: res.data.database === true,
-                success: res.data.success === true
-            }, false);
+            recordHttpOutcome(
+                '/api/status',
+                'GET',
+                res,
+                {
+                    server_version:
+                        res.data.version || null,
+                    server_status:
+                        res.data.status || null,
+                    database:
+                        res.data.database === true,
+                    success:
+                        res.data.success === true
+                },
+                false
+            );
 
             notify(
-                'Сервер доступний: ' + res.duration_ms + ' мс',
+                'Сервер доступний: ' +
+                res.duration_ms + ' мс',
                 'success'
             );
         })
         .catch(function (err) {
             if (!err.responseTimeMs) {
-                err.responseTimeMs = Date.now() - started;
+                err.responseTimeMs =
+                    Date.now() - started;
             }
 
-            recordHttpOutcome('/api/status', 'GET', err, null, true);
+            recordHttpOutcome(
+                '/api/status',
+                'GET',
+                err,
+                null,
+                true
+            );
 
             notify(
-                'Помилка перевірки сервера: ' + err.message,
+                'Помилка перевірки сервера: ' +
+                err.message,
                 'error',
                 10000
             );
@@ -1119,7 +1463,14 @@ function registerSettings() {
     Lampa.SettingsApi.addComponent({
         component: COMPONENT,
         name: 'Lampa Sync',
-        icon: '<svg viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="2"><path d="M20 7v5h-5"/><path d="M4 17v-5h5"/><path d="M5.6 9A7 7 0 0 1 18 6l2 6"/><path d="M18.4 15A7 7 0 0 1 6 18l-2-6"/></svg>'
+        icon:
+            '<svg viewBox="0 0 24 24" width="24" height="24" ' +
+            'fill="none" stroke="currentColor" stroke-width="2">' +
+            '<path d="M20 7v5h-5"/>' +
+            '<path d="M4 17v-5h5"/>' +
+            '<path d="M5.6 9A7 7 0 0 1 18 6l2 6"/>' +
+            '<path d="M18.4 15A7 7 0 0 1 6 18l-2-6"/>' +
+            '</svg>'
     });
 
     var items = [
@@ -1132,16 +1483,24 @@ function registerSettings() {
             type: 'trigger',
             default: true,
             label: 'Увімкнути синхронізацію',
-            desc: 'Дозволити збереження та відновлення прогресу перегляду'
+            desc:
+                'Дозволити збереження та відновлення ' +
+                'прогресу перегляду'
         },
         {
             name: KEYS.autoRefresh,
             type: 'trigger',
             default: true,
-            label: 'Автоматичне оновлення з інших пристроїв',
-            desc: 'Перевіряти новий прогрес кожні 2 хвилини. Можна вимкнути.',
+            label:
+                'Автоматичне оновлення з інших пристроїв',
+            desc:
+                'Перевіряти новий прогрес кожні 2 хвилини. ' +
+                'Можна вимкнути.',
             onChange: function () {
-                setTimeout(updateAutomaticRefresh, 200);
+                setTimeout(
+                    updateAutomaticRefresh,
+                    200
+                );
             }
         },
         {
@@ -1155,10 +1514,14 @@ function registerSettings() {
             placeholder: 'Встав спільний токен',
             default: '',
             label: 'Спільний токен доступу',
-            desc: 'Використовуй однаковий токен на всіх своїх пристроях',
+            desc:
+                'Використовуй однаковий токен ' +
+                'на всіх своїх пристроях',
             onChange: function () {
                 setTimeout(function () {
-                    verifyToken(true).catch(function () {});
+                    verifyToken(true).catch(
+                        function () {}
+                    );
                 }, 500);
             }
         },
@@ -1166,7 +1529,9 @@ function registerSettings() {
             name: KEYS.checkConn,
             type: 'button',
             label: 'Перевірити підключення',
-            desc: 'Перевірити токен, отримати історію та виміряти час відповіді API',
+            desc:
+                'Перевірити токен, отримати історію ' +
+                'та виміряти час відповіді API',
             onChange: function () {
                 setTimeout(checkConnection, 100);
             }
@@ -1175,7 +1540,9 @@ function registerSettings() {
             name: KEYS.checkServer,
             type: 'button',
             label: 'Перевірити сервер',
-            desc: 'Перевірити доступність Worker і бази даних без перевірки токена',
+            desc:
+                'Перевірити доступність Worker ' +
+                'і бази даних без перевірки токена',
             onChange: function () {
                 setTimeout(checkServer, 100);
             }
@@ -1188,7 +1555,9 @@ function registerSettings() {
             name: KEYS.diagnosticBtn,
             type: 'button',
             label: 'Скопіювати діагностику',
-            desc: 'Скопіювати час відповіді API, Request ID, історію помилок і журнал подій',
+            desc:
+                'Скопіювати час відповіді API, Request ID, ' +
+                'історію помилок і журнал подій',
             onChange: function () {
                 setTimeout(copyDiagnostic, 100);
             }
@@ -1216,9 +1585,17 @@ function registerSettings() {
             type: item.type
         };
 
-        if ('default' in item) param.default = item.default;
-        if ('values' in item) param.values = item.values;
-        if ('placeholder' in item) param.placeholder = item.placeholder;
+        if ('default' in item) {
+            param.default = item.default;
+        }
+
+        if ('values' in item) {
+            param.values = item.values;
+        }
+
+        if ('placeholder' in item) {
+            param.placeholder = item.placeholder;
+        }
 
         var entry = {
             component: COMPONENT,
@@ -1229,7 +1606,9 @@ function registerSettings() {
             }
         };
 
-        if (item.onChange) entry.onChange = item.onChange;
+        if (item.onChange) {
+            entry.onChange = item.onChange;
+        }
 
         Lampa.SettingsApi.addParam(entry);
     });
@@ -1253,11 +1632,19 @@ function saveTimeline(event) {
     var road = data.road;
     var card = getCurrentCard();
 
+    diagnosePlayerPlaylist(
+        'timeline_update',
+        road
+    );
+
     var episodeData = getEpisodeData(road);
+
     var s = episodeData.season;
     var e = episodeData.episode;
 
-    var roadId = String(road.id || road.card || '');
+    var roadId = String(
+        road.id || road.card || ''
+    );
 
     var type = getMovieType(
         roadId,
@@ -1265,24 +1652,37 @@ function saveTimeline(event) {
     );
 
     if (type === 'tv' && (!s || !e)) {
-        var dKey = String(road.card || road.id || card.id || 'unknown');
+        var dKey = String(
+            road.card ||
+            road.id ||
+            card.id ||
+            'unknown'
+        );
 
         if (!tvMetadataDiagnosticSeen[dKey]) {
             tvMetadataDiagnosticSeen[dKey] = true;
 
-            writeDiagnostic('TV TIMELINE METADATA MISSING', {
-                problem: 'season_or_episode_not_provided',
-                missing_season: !s,
-                missing_episode: !e,
-                road: road,
-                current_card: card
-            });
+            writeDiagnostic(
+                'TV TIMELINE METADATA MISSING',
+                {
+                    problem:
+                        'season_or_episode_not_provided',
+                    missing_season: !s,
+                    missing_episode: !e,
+                    road: road,
+                    current_card: card
+                }
+            );
         }
     }
 
     var hash = String(data.hash || '');
 
-    if (hash && remoteHashes[hash] && remoteHashes[hash] > Date.now()) {
+    if (
+        hash &&
+        remoteHashes[hash] &&
+        remoteHashes[hash] > Date.now()
+    ) {
         return;
     }
 
@@ -1292,15 +1692,27 @@ function saveTimeline(event) {
         saveDiagnostic(event, data, road);
 
         return notify(
-            'Прогрес отримано, але ID не знайдено. Діагностику підготовлено.'
+            'Прогрес отримано, але ID не знайдено. ' +
+            'Діагностику підготовлено.'
         );
     }
 
-    var time = Math.floor(Number(road.time) || 0);
-    var duration = Math.floor(Number(road.duration) || 0);
+    var time = Math.floor(
+        Number(road.time) || 0
+    );
+
+    var duration = Math.floor(
+        Number(road.duration) || 0
+    );
+
     var percent = Number(road.percent) || 0;
 
-    if (duration <= 0 || (time < 3 && percent < 95)) return;
+    if (
+        duration <= 0 ||
+        (time < 3 && percent < 95)
+    ) {
+        return;
+    }
 
     var signature = [
         time,
@@ -1308,13 +1720,10 @@ function saveTimeline(event) {
         Math.floor(percent)
     ].join('_');
 
-    if (lastSaved[movieId] === signature) return;
+    if (lastSaved[movieId] === signature) {
+        return;
+    }
 
-    /*
-     * Ігноруємо тільки той самий прогрес,
-     * який уже відправляється активним запитом.
-     * Новий прогрес буде поставлений у чергу.
-     */
     if (
         saveRunning &&
         activeSaveId === movieId &&
@@ -1330,17 +1739,20 @@ function saveTimeline(event) {
         return;
     }
 
-    var originalTitle = getOriginalTimelineTitle(card);
+    var originalTitle =
+        getOriginalTimelineTitle(card);
 
     if (!originalTitle) {
         saveDiagnostic(event, data, road);
 
         return notify(
-            'Не знайдено оригінальну назву для Timeline. Діагностику підготовлено.'
+            'Не знайдено оригінальну назву для Timeline. ' +
+            'Діагностику підготовлено.'
         );
     }
 
     var now = Date.now();
+
     localChanges[movieId] = now;
 
     var payload = {
@@ -1362,11 +1774,23 @@ function saveTimeline(event) {
         title: originalTitle
     });
 
-    enqueueSave(movieId, payload, signature, now);
+    enqueueSave(
+        movieId,
+        payload,
+        signature,
+        now
+    );
 }
 
-function makeRestoreResult(status, reason, item, error) {
-    item = item && typeof item === 'object' ? item : {};
+function makeRestoreResult(
+    status,
+    reason,
+    item,
+    error
+) {
+    item = item && typeof item === 'object'
+        ? item
+        : {};
 
     var out = {
         status: status,
@@ -1379,7 +1803,10 @@ function makeRestoreResult(status, reason, item, error) {
     };
 
     if (error) {
-        out.error = error.message ? error.message : String(error);
+        out.error = error.message
+            ? error.message
+            : String(error);
+
         out.error_name = error.name || '';
     }
 
@@ -1388,17 +1815,29 @@ function makeRestoreResult(status, reason, item, error) {
 
 function applyRemoteItem(item) {
     if (!item || typeof item !== 'object') {
-        return makeRestoreResult('skipped', 'invalid_item', item);
+        return makeRestoreResult(
+            'skipped',
+            'invalid_item',
+            item
+        );
     }
 
     if (!item.movie_id) {
-        return makeRestoreResult('skipped', 'invalid_movie_id', item);
+        return makeRestoreResult(
+            'skipped',
+            'invalid_movie_id',
+            item
+        );
     }
 
     var parsed = parseMovieId(item.movie_id);
 
     if (!parsed.card) {
-        return makeRestoreResult('skipped', 'invalid_movie_id', item);
+        return makeRestoreResult(
+            'skipped',
+            'invalid_movie_id',
+            item
+        );
     }
 
     var time = Number(item.time) || 0;
@@ -1412,9 +1851,15 @@ function applyRemoteItem(item) {
         );
     }
 
-    var isTv = getMovieType(parsed.card, item.movie_type) === 'tv';
+    var isTv = getMovieType(
+        parsed.card,
+        item.movie_type
+    ) === 'tv';
 
-    if (isTv && (!parsed.season || !parsed.episode)) {
+    if (
+        isTv &&
+        (!parsed.season || !parsed.episode)
+    ) {
         return makeRestoreResult(
             'skipped',
             'invalid_tv_episode',
@@ -1423,12 +1868,17 @@ function applyRemoteItem(item) {
     }
 
     var movieId = String(item.movie_id);
-    var remoteUpdated = Number(item.updated_at || 0) * 1000;
+
+    var remoteUpdated =
+        Number(item.updated_at || 0) * 1000;
 
     if (
         pendingSaves[movieId] ||
         saveQueue[movieId] ||
-        (saveRunning && activeSaveId === movieId)
+        (
+            saveRunning &&
+            activeSaveId === movieId
+        )
     ) {
         return makeRestoreResult(
             'skipped',
@@ -1489,10 +1939,13 @@ function applyRemoteItem(item) {
     try {
         hash = makeTimelineHash(item, parsed);
     } catch (e) {
-        writeDiagnostic('TIMELINE HASH ERROR', {
-            movie_id: movieId,
-            error: e.message || String(e)
-        });
+        writeDiagnostic(
+            'TIMELINE HASH ERROR',
+            {
+                movie_id: movieId,
+                error: e.message || String(e)
+            }
+        );
 
         return makeRestoreResult(
             'error',
@@ -1512,7 +1965,10 @@ function applyRemoteItem(item) {
 
     var params = {
         hash: hash,
-        percent: Math.min(100, Math.round(time / duration * 100)),
+        percent: Math.min(
+            100,
+            Math.round(time / duration * 100)
+        ),
         time: time,
         duration: duration,
         updated: remoteUpdated,
@@ -1526,10 +1982,12 @@ function applyRemoteItem(item) {
     }
 
     var blockUntil = Date.now() + 5000;
+
     remoteHashes[hash] = blockUntil;
 
     try {
         Lampa.Timeline.update(params);
+
         lastRemoteState[movieId] = remoteSig;
 
         setTimeout(function () {
@@ -1546,10 +2004,13 @@ function applyRemoteItem(item) {
     } catch (e) {
         delete remoteHashes[hash];
 
-        writeDiagnostic('TIMELINE RESTORE FAILURE', {
-            movie_id: movieId,
-            error: e.message || String(e)
-        });
+        writeDiagnostic(
+            'TIMELINE RESTORE FAILURE',
+            {
+                movie_id: movieId,
+                error: e.message || String(e)
+            }
+        );
 
         return makeRestoreResult(
             'error',
@@ -1561,7 +2022,9 @@ function applyRemoteItem(item) {
 }
 
 function loadRemoteHistory(showResult) {
-    if (showResult) historyNotifyOnComplete = true;
+    if (showResult) {
+        historyNotifyOnComplete = true;
+    }
 
     if (!isReadyForSync()) {
         historyLastOutcome = 'disabled';
@@ -1578,16 +2041,19 @@ function loadRemoteHistory(showResult) {
         return Promise.resolve(false);
     }
 
-    if (historyLoading) return historyLoading;
+    if (historyLoading) {
+        return historyLoading;
+    }
 
     if (saveRunning || hasQueuedSaves()) {
         historyLastOutcome = 'deferred';
         return Promise.resolve(false);
     }
 
-    var controller = typeof AbortController !== 'undefined'
-        ? new AbortController()
-        : null;
+    var controller =
+        typeof AbortController !== 'undefined'
+            ? new AbortController()
+            : null;
 
     historyController = controller;
     historyAbortForSave = false;
@@ -1595,11 +2061,18 @@ function loadRemoteHistory(showResult) {
 
     writeDiagnostic('HISTORY LOAD START', {
         endpoint: '/api/history',
-        reason: showResult ? 'manual' : 'automatic_or_startup',
+        reason: showResult
+            ? 'manual'
+            : 'automatic_or_startup',
         timeout_ms: GET_TIMEOUT
     });
 
-    var req = request('/api/history', 'GET', null, controller)
+    var req = request(
+        '/api/history',
+        'GET',
+        null,
+        controller
+    )
         .then(function (data) {
             var history = data.history || [];
 
@@ -1624,9 +2097,13 @@ function loadRemoteHistory(showResult) {
                     );
                 }
 
-                if (r.status === 'restored') restored++;
-                else if (r.status === 'error') errors++;
-                else skipped++;
+                if (r.status === 'restored') {
+                    restored++;
+                } else if (r.status === 'error') {
+                    errors++;
+                } else {
+                    skipped++;
+                }
 
                 reasonCounts[r.reason] =
                     (reasonCounts[r.reason] || 0) + 1;
@@ -1634,7 +2111,8 @@ function loadRemoteHistory(showResult) {
                 itemResults.push(r);
             });
 
-            var m = lastRequestMetrics['/api/history'] || {};
+            var m =
+                lastRequestMetrics['/api/history'] || {};
 
             var summary = {
                 total: history.length,
@@ -1643,25 +2121,31 @@ function loadRemoteHistory(showResult) {
                 errors: errors,
                 reason_counts: reasonCounts,
                 item_results: itemResults,
-                response_time_ms: m.response_time_ms || null,
+                response_time_ms:
+                    m.response_time_ms || null,
                 request_id: m.request_id || null
             };
 
             lastHistoryRestoreSummary = summary;
             historyLastOutcome = 'success';
 
-            writeDiagnostic('HISTORY LOAD SUCCESS', summary);
+            writeDiagnostic(
+                'HISTORY LOAD SUCCESS',
+                summary
+            );
 
             if (restored > 0) {
                 notify(
-                    'Оновлено прогрес: ' + restored +
-                    ' із ' + history.length,
+                    'Оновлено прогрес: ' +
+                    restored + ' із ' +
+                    history.length,
                     'success'
                 );
             } else if (historyNotifyOnComplete) {
                 notify(
                     history.length
-                        ? 'Історія перевірена. Нового прогресу немає.'
+                        ? 'Історія перевірена. ' +
+                          'Нового прогресу немає.'
                         : 'Історія перегляду поки порожня.',
                     'success'
                 );
@@ -1677,10 +2161,13 @@ function loadRemoteHistory(showResult) {
             if (historyAbortForSave) {
                 historyLastOutcome = 'preempted';
 
-                writeDiagnostic('HISTORY LOAD PREEMPTED', {
-                    reason: 'local_save_priority',
-                    error: err.message
-                });
+                writeDiagnostic(
+                    'HISTORY LOAD PREEMPTED',
+                    {
+                        reason: 'local_save_priority',
+                        error: err.message
+                    }
+                );
 
                 return false;
             }
@@ -1688,24 +2175,31 @@ function loadRemoteHistory(showResult) {
             if (err.name === 'AbortError') {
                 historyLastOutcome = 'aborted';
 
-                writeDiagnostic('HISTORY LOAD ABORTED', {
-                    reason: 'request_aborted',
-                    error: err.message
-                });
+                writeDiagnostic(
+                    'HISTORY LOAD ABORTED',
+                    {
+                        reason: 'request_aborted',
+                        error: err.message
+                    }
+                );
 
                 return false;
             }
 
             historyLastOutcome = 'failure';
 
-            writeDiagnostic('HISTORY LOAD FAILURE', {
-                endpoint: '/api/history',
-                error: err.message,
-                timeout: !!err.isTimeout
-            });
+            writeDiagnostic(
+                'HISTORY LOAD FAILURE',
+                {
+                    endpoint: '/api/history',
+                    error: err.message,
+                    timeout: !!err.isTimeout
+                }
+            );
 
             notify(
-                'Помилка завантаження історії: ' + err.message,
+                'Помилка завантаження історії: ' +
+                err.message,
                 'error',
                 10000
             );
@@ -1720,7 +2214,9 @@ function loadRemoteHistory(showResult) {
             }
 
             if (hasQueuedSaves()) {
-                scheduleSaveDrain(immediateSaveRequested ? 0 : 100);
+                scheduleSaveDrain(
+                    immediateSaveRequested ? 0 : 100
+                );
             } else if (!saveRunning) {
                 immediateSaveRequested = false;
             }
@@ -1734,15 +2230,28 @@ function loadRemoteHistory(showResult) {
 }
 
 function scheduleHistorySync(delay) {
-    if (syncTimer) clearTimeout(syncTimer);
+    if (syncTimer) {
+        clearTimeout(syncTimer);
+    }
+
     syncTimer = null;
 
-    if (!initialized || !autoRefreshEnabled()) return;
+    if (
+        !initialized ||
+        !autoRefreshEnabled()
+    ) {
+        return;
+    }
 
     syncTimer = setTimeout(function () {
         syncTimer = null;
 
-        if (!initialized || !autoRefreshEnabled()) return;
+        if (
+            !initialized ||
+            !autoRefreshEnabled()
+        ) {
+            return;
+        }
 
         if (!isReadyForSync()) {
             return scheduleHistorySync(60000);
@@ -1768,7 +2277,10 @@ function scheduleHistorySync(delay) {
                 ].indexOf(historyLastOutcome) !== -1
             ) {
                 retryCount = 0;
-                return scheduleHistorySync(SYNC_INTERVAL);
+
+                return scheduleHistorySync(
+                    SYNC_INTERVAL
+                );
             }
 
             retryCount++;
@@ -1793,7 +2305,10 @@ function updateAutomaticRefresh() {
 
     retryCount = 0;
 
-    if (initialized && autoRefreshEnabled()) {
+    if (
+        initialized &&
+        autoRefreshEnabled()
+    ) {
         scheduleHistorySync(SYNC_INTERVAL);
     }
 }
@@ -1812,10 +2327,14 @@ function init() {
 
     initialized = true;
 
-    var storedMetrics = readStorage(KEYS.metrics, {});
-    var storedErrors = readStorage(KEYS.errors, []);
+    var storedMetrics =
+        readStorage(KEYS.metrics, {});
 
-    lastRequestMetrics = storedMetrics &&
+    var storedErrors =
+        readStorage(KEYS.errors, []);
+
+    lastRequestMetrics =
+        storedMetrics &&
         typeof storedMetrics === 'object' &&
         !Array.isArray(storedMetrics)
             ? storedMetrics
@@ -1827,7 +2346,10 @@ function init() {
 
     registerSettings();
 
-    Lampa.Timeline.listener.follow('update', saveTimeline);
+    Lampa.Timeline.listener.follow(
+        'update',
+        saveTimeline
+    );
 
     if (
         Lampa.Player &&
@@ -1835,28 +2357,45 @@ function init() {
         typeof Lampa.Player.listener.follow === 'function'
     ) {
         try {
-            Lampa.Player.listener.follow('close', function () {
-                writeDiagnostic('PLAYER CLOSE EVENT RECEIVED', {
-                    queued: Object.keys(saveQueue).length,
-                    save_running: saveRunning,
-                    history_loading: !!historyLoading
-                });
+            Lampa.Player.listener.follow(
+                'close',
+                function () {
+                    diagnosePlayerPlaylist(
+                        'player_close'
+                    );
 
-                flushSaveQueueImmediately();
-            });
+                    writeDiagnostic(
+                        'PLAYER CLOSE EVENT RECEIVED',
+                        {
+                            queued:
+                                Object.keys(saveQueue).length,
+                            save_running: saveRunning,
+                            history_loading: !!historyLoading
+                        }
+                    );
+
+                    flushSaveQueueImmediately();
+                }
+            );
         } catch (e) {}
     }
 
-    if (Lampa.Listener && Lampa.Listener.follow) {
-        Lampa.Listener.follow('state:changed', function (ev) {
-            if (
-                ev &&
-                ev.data &&
-                ev.data.target === 'timeline'
-            ) {
-                saveTimeline(ev);
+    if (
+        Lampa.Listener &&
+        Lampa.Listener.follow
+    ) {
+        Lampa.Listener.follow(
+            'state:changed',
+            function (ev) {
+                if (
+                    ev &&
+                    ev.data &&
+                    ev.data.target === 'timeline'
+                ) {
+                    saveTimeline(ev);
+                }
             }
-        });
+        );
     }
 
     writeDiagnostic('PLUGIN INITIALIZED', {
@@ -1865,17 +2404,15 @@ function init() {
         token_present: !!getToken()
     });
 
-    if (getToken()) loadRemoteHistory();
+    if (getToken()) {
+        loadRemoteHistory();
+    }
 
     updateAutomaticRefresh();
 
     return true;
 }
 
-/*
- * Не блокуємо повторну ініціалізацію,
- * якщо Lampa ще не готова в момент виконання скрипта.
- */
 function start() {
     if (init()) return;
 
@@ -1884,9 +2421,14 @@ function start() {
         Lampa.Listener &&
         Lampa.Listener.follow
     ) {
-        Lampa.Listener.follow('app', function (e) {
-            if (e && e.type === 'ready') init();
-        });
+        Lampa.Listener.follow(
+            'app',
+            function (e) {
+                if (e && e.type === 'ready') {
+                    init();
+                }
+            }
+        );
     }
 }
 
@@ -1897,9 +2439,14 @@ if (window.appready) {
     Lampa.Listener &&
     Lampa.Listener.follow
 ) {
-    Lampa.Listener.follow('app', function (e) {
-        if (e && e.type === 'ready') start();
-    });
+    Lampa.Listener.follow(
+        'app',
+        function (e) {
+            if (e && e.type === 'ready') {
+                start();
+            }
+        }
+    );
 }
 
 })();

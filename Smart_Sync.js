@@ -1,17 +1,17 @@
-
 /**
- * Lampa Sync 1.4.0 Premium Sync
+ * Lampa Sync 1.4.1 Stability Update
  * Cross-device Watch History
  *
- * Based on Lampa Sync 1.3.5 Compact
+ * Based on Lampa Sync 1.4.0 Premium Sync
  *
  * NEW:
- * - Smart Sync: request deduplication and save-priority protection
- * - Sync Statistics: persistent synchronization statistics
- * - Diagnostic Export: full JSON report download / clipboard fallback
- * - Premium Sync Indicator: compact graphite / gold success notification
- * - Silent successful background saves
- * - Improved enable / disable and token-change handling
+ * - Exponential backoff after failed history requests
+ * - Automatic requests respect retry cooldown
+ * - Manual sync can bypass cooldown
+ * - Separate manual / automatic sync statistics
+ * - Safer diagnostic export: user_id redaction
+ * - Improved invalid TV episode diagnostics
+ * - Better protection against stale request results
  *
  * PRESERVED:
  * - Worker API 2.0.2 compatibility
@@ -19,17 +19,18 @@
  * - Timeline hash restore
  * - Priority Save Queue / Retry
  * - Local progress protection
+ * - Premium Sync Indicator
  * - Request diagnostics and timeouts
  */
 (function () {
 'use strict';
 
-if (window.lampa_sync_plugin_140) return;
-window.lampa_sync_plugin_140 = true;
+if (window.lampa_sync_plugin_141) return;
+window.lampa_sync_plugin_141 = true;
 
 var API = 'https://lampa-sync-api.unclezhenya24.workers.dev';
 var COMPONENT = 'lampa_sync';
-var VERSION = '1.4.0';
+var VERSION = '1.4.1';
 
 var KEYS = {
     token: 'lampa_sync_token',
@@ -54,12 +55,15 @@ var SAVE_RETRY_MAX = 180000;
 var GET_TIMEOUT = 25000;
 var POST_TIMEOUT = 30000;
 
-/* Smart Sync */
 var MIN_HISTORY_INTERVAL = 30000;
 var lastHistoryCheck = 0;
 var lastSuccessfulHistoryCheck = 0;
 var historyRequestGeneration = 0;
 var authGeneration = 0;
+
+/* History retry protection */
+var historyFailureCount = 0;
+var historyRetryAfter = 0;
 
 /* Runtime state */
 var remoteHashes = {};
@@ -85,6 +89,7 @@ var historyAbortForSave = false;
 var historyLastOutcome = '';
 var historyNotifyOnComplete = false;
 var historyNoticeRequested = false;
+var historyCurrentMode = '';
 
 var connectionCheckPromise = null;
 var syncTimer = null;
@@ -102,12 +107,22 @@ var statistics = {
     sync_attempts: 0,
     sync_successes: 0,
     sync_failures: 0,
+
+    manual_sync_attempts: 0,
+    manual_sync_successes: 0,
+    manual_sync_failures: 0,
+
+    automatic_sync_attempts: 0,
+    automatic_sync_successes: 0,
+    automatic_sync_failures: 0,
+
     restored_total: 0,
     skipped_total: 0,
     restore_errors: 0,
     save_successes: 0,
     save_failures: 0,
     retry_attempts: 0,
+
     last_sync_at: null,
     last_success_at: null,
     last_sync_duration_ms: null,
@@ -187,10 +202,22 @@ function incrementStatistic(key, amount) {
     saveStatistics();
 }
 
+function sanitizeDiagnosticText(value) {
+    return String(value || '')
+        .replace(
+            /(["']?user_id["']?\s*:\s*["']?)[^"',}\s]+/gi,
+            '$1[приховано]'
+        )
+        .replace(
+            /(["']?userId["']?\s*:\s*["']?)[^"',}\s]+/gi,
+            '$1[приховано]'
+        );
+}
+
 function safeStringify(value) {
     try {
         return JSON.stringify(value, function (key, item) {
-            if (/token|password|authorization|secret|credential/i.test(key)) {
+            if (/token|password|authorization|secret|credential|user_id|userid/i.test(key)) {
                 return '[приховано]';
             }
 
@@ -201,10 +228,14 @@ function safeStringify(value) {
                 return sanitizeUrl(item);
             }
 
+            if (typeof item === 'string') {
+                return sanitizeDiagnosticText(item);
+            }
+
             return item;
         }, 2);
     } catch (e) {
-        return String(value);
+        return sanitizeDiagnosticText(value);
     }
 }
 
@@ -212,8 +243,8 @@ function sanitizeUrl(value) {
     try {
         var url = new URL(value);
         var sensitive = /token|key|secret|auth|password|session|code/i;
-
         var keys = [];
+
         url.searchParams.forEach(function (v, k) {
             keys.push(k);
         });
@@ -247,23 +278,13 @@ function writeDiagnostic(name, details) {
 }
 
 function getStatisticsSummary() {
-    return {
-        sync_attempts: statistics.sync_attempts,
-        sync_successes: statistics.sync_successes,
-        sync_failures: statistics.sync_failures,
-        restored_total: statistics.restored_total,
-        skipped_total: statistics.skipped_total,
-        restore_errors: statistics.restore_errors,
-        save_successes: statistics.save_successes,
-        save_failures: statistics.save_failures,
-        retry_attempts: statistics.retry_attempts,
-        last_sync_at: statistics.last_sync_at,
-        last_success_at: statistics.last_success_at,
-        last_sync_duration_ms: statistics.last_sync_duration_ms,
-        last_api_latency_ms: statistics.last_api_latency_ms,
-        last_restored_count: statistics.last_restored_count,
-        last_history_count: statistics.last_history_count
-    };
+    var result = {};
+
+    Object.keys(statistics).forEach(function (key) {
+        result[key] = statistics[key];
+    });
+
+    return result;
 }
 
 function getDiagnosticObject() {
@@ -273,6 +294,7 @@ function getDiagnosticObject() {
         plugin_version: VERSION,
         api: API,
         worker_compatibility: '2.0.2',
+
         settings: {
             enabled: enabled(),
             token_present: !!getToken(),
@@ -282,12 +304,23 @@ function getDiagnosticObject() {
             get_timeout_ms: GET_TIMEOUT,
             post_timeout_ms: POST_TIMEOUT
         },
+
         runtime: {
             initialized: initialized,
             history_loading: !!historyLoading,
+            history_mode: historyCurrentMode || null,
             history_last_outcome: historyLastOutcome,
             last_history_check: lastHistoryCheck || null,
-            last_successful_history_check: lastSuccessfulHistoryCheck || null,
+            last_successful_history_check:
+                lastSuccessfulHistoryCheck || null,
+
+            history_failure_count: historyFailureCount,
+            history_retry_after: historyRetryAfter || null,
+            history_retry_remaining_ms: Math.max(
+                0,
+                historyRetryAfter - Date.now()
+            ),
+
             save_queue_size: Object.keys(saveQueue).length,
             save_queue_ids: Object.keys(saveQueue),
             save_running: saveRunning,
@@ -297,6 +330,7 @@ function getDiagnosticObject() {
             pending_save_count: Object.keys(pendingSaves).length,
             local_changes_count: Object.keys(localChanges).length
         },
+
         statistics: getStatisticsSummary(),
         last_requests: lastRequestMetrics,
         recent_errors: recentErrors,
@@ -310,7 +344,9 @@ function getDiagnostic() {
         '============================================\n\n' +
         safeStringify(getDiagnosticObject()) +
         '\n\nЖУРНАЛ ПОДІЙ:\n============================================\n\n' +
-        String(readStorage(KEYS.diagnosticData, '') || '');
+        sanitizeDiagnosticText(
+            String(readStorage(KEYS.diagnosticData, '') || '')
+        );
 }
 
 function copyText(text, successMessage) {
@@ -352,7 +388,9 @@ function copyDiagnostic() {
 function exportDiagnostic() {
     var report = {
         diagnostic: getDiagnosticObject(),
-        event_log: String(readStorage(KEYS.diagnosticData, '') || ''),
+        event_log: sanitizeDiagnosticText(
+            String(readStorage(KEYS.diagnosticData, '') || '')
+        ),
         exported_at: new Date().toISOString()
     };
 
@@ -428,7 +466,6 @@ function showPremiumNotice(title, subtitle, type) {
 
     node.querySelector('.lsp-title').textContent = title;
     node.querySelector('.lsp-subtitle').textContent = subtitle;
-
     node.style.setProperty('--lsp-accent', accent);
 
     var style = document.getElementById('lampa-sync-premium-style');
@@ -505,19 +542,13 @@ function showSyncSuccess(summary) {
     if (now - lastStartupNoticeAt < 5000) return;
     lastStartupNoticeAt = now;
 
-    if (summary && summary.restored > 0) {
-        showPremiumNotice(
-            'SYNC COMPLETE',
-            'Історію перегляду синхронізовано',
-            'success'
-        );
-    } else {
-        showPremiumNotice(
-            'SYNC COMPLETE',
-            'Історія перегляду актуальна',
-            'success'
-        );
-    }
+    showPremiumNotice(
+        'SYNC COMPLETE',
+        summary && summary.restored > 0
+            ? 'Історію перегляду синхронізовано'
+            : 'Історія перегляду актуальна',
+        'success'
+    );
 }
 
 function rememberError(path, method, error, metrics) {
@@ -567,6 +598,7 @@ function recordHttpOutcome(path, method, result, extra, isError) {
 
     if (isError) {
         rememberError(path, method, result, metrics);
+
         writeDiagnostic('HTTP ERROR', {
             path: path,
             method: method,
@@ -594,6 +626,7 @@ function fetchJson(url, options, timeout, externalController) {
         var finished = false;
         var started = Date.now();
         var timedOut = false;
+
         var controller = externalController ||
             (typeof AbortController !== 'undefined'
                 ? new AbortController()
@@ -1034,6 +1067,15 @@ function getRetryDelay(min, max, attempt, cap) {
     )));
 }
 
+function getHistoryRetryDelay() {
+    return getRetryDelay(
+        RETRY_MIN,
+        RETRY_MAX,
+        Math.max(1, historyFailureCount),
+        4
+    );
+}
+
 function scheduleSaveDrain(delay) {
     if (saveDrainTimer) clearTimeout(saveDrainTimer);
 
@@ -1165,8 +1207,6 @@ function drainSaveQueue() {
             remaining_queue: Object.keys(saveQueue).length
         });
 
-        /* Успішне збереження працює тихо — без Noty. */
-
         if (hasQueuedSaves()) {
             scheduleSaveDrain(immediateSaveRequested ? 0 : 100);
         } else {
@@ -1201,8 +1241,10 @@ function drainSaveQueue() {
 
         var retryItem = saveQueue[movieId] || item;
         var delay = getRetryDelay(
-            SAVE_RETRY_MIN, SAVE_RETRY_MAX,
-            retryItem.attempts || 1, 5
+            SAVE_RETRY_MIN,
+            SAVE_RETRY_MAX,
+            retryItem.attempts || 1,
+            5
         );
 
         writeDiagnostic('TIMELINE SAVE FAILURE', {
@@ -1353,6 +1395,26 @@ function makeRestoreResult(status, reason, item, error) {
     return result;
 }
 
+function classifyInvalidTvId(movieId) {
+    var value = String(movieId || '');
+
+    if (!/^tv[_-]\d+/i.test(value)) return 'not_tv_id';
+
+    if (/^tv[_-]\d+$/i.test(value)) {
+        return 'tv_series_id_without_episode';
+    }
+
+    if (/^tv[_-]\d+:[s]\d+:[e]\d+$/i.test(value)) {
+        return 'valid_tv_episode_id';
+    }
+
+    if (/^tv[_-]\d+/.test(value)) {
+        return 'malformed_tv_episode_id';
+    }
+
+    return 'invalid_tv_episode_id';
+}
+
 function applyRemoteItem(item) {
     if (!item || typeof item !== 'object') {
         return makeRestoreResult('skipped', 'invalid_item', item);
@@ -1363,6 +1425,7 @@ function applyRemoteItem(item) {
     }
 
     var parsed = parseMovieId(item.movie_id);
+
     if (!parsed.card) {
         return makeRestoreResult('skipped', 'invalid_movie_id', item);
     }
@@ -1377,7 +1440,34 @@ function applyRemoteItem(item) {
     var isTv = getMovieType(parsed.card, item.movie_type) === 'tv';
 
     if (isTv && (!parsed.season || !parsed.episode)) {
-        return makeRestoreResult('skipped', 'invalid_tv_episode', item);
+        var invalidReason = classifyInvalidTvId(item.movie_id);
+
+        writeDiagnostic('INVALID TV EPISODE SKIPPED', {
+            movie_id: item.movie_id,
+            classification: invalidReason,
+            movie_type: item.movie_type || null,
+            season: parsed.season || null,
+            episode: parsed.episode || null
+        });
+
+        return makeRestoreResult(
+            'skipped',
+            invalidReason,
+            item
+        );
+    }
+
+    if (isTv && (
+        !Number.isInteger(parsed.season) ||
+        !Number.isInteger(parsed.episode) ||
+        parsed.season < 1 ||
+        parsed.episode < 1
+    )) {
+        return makeRestoreResult(
+            'skipped',
+            'invalid_tv_episode_numbers',
+            item
+        );
     }
 
     var movieId = String(item.movie_id);
@@ -1463,14 +1553,12 @@ function applyRemoteItem(item) {
 }
 
 /*
- * Smart Sync:
- * - no duplicate concurrent history requests;
- * - do not GET while local saves are waiting;
- * - avoid too-frequent repeat checks;
- * - already applied remote states are ignored.
- *
- * Worker 2.0.2 does not expose a history revision / ETag endpoint.
- * Therefore cross-device changes still require a periodic history GET.
+ * History request protection:
+ * - one active GET at a time;
+ * - local Save Queue has priority;
+ * - automatic retries use exponential backoff;
+ * - manual requests can bypass the cooldown;
+ * - stale requests cannot update history after token changes.
  */
 function loadRemoteHistory(options) {
     options = options || {};
@@ -1480,6 +1568,8 @@ function loadRemoteHistory(options) {
 
     var showResult = !!options.manual;
     var premiumNotice = !!options.premiumNotice;
+    var mode = showResult ? 'manual' :
+        premiumNotice ? 'startup' : 'automatic';
 
     if (showResult) historyNotifyOnComplete = true;
     if (premiumNotice) historyNoticeRequested = true;
@@ -1497,23 +1587,47 @@ function loadRemoteHistory(options) {
         return Promise.resolve(false);
     }
 
+    /* Join an existing request instead of starting another GET. */
     if (historyLoading) {
         if (showResult) historyNotifyOnComplete = true;
         if (premiumNotice) historyNoticeRequested = true;
+
+        writeDiagnostic('HISTORY REQUEST JOINED', {
+            requested_mode: mode,
+            active_mode: historyCurrentMode
+        });
+
         return historyLoading;
     }
 
+    /* Never GET while a local save is pending. */
     if (saveRunning || hasQueuedSaves()) {
         historyLastOutcome = 'deferred';
+
         writeDiagnostic('SMART SYNC DEFERRED', {
             reason: 'local_save_priority',
             queue_size: Object.keys(saveQueue).length,
-            save_running: saveRunning
+            save_running: saveRunning,
+            mode: mode
         });
+
         return Promise.resolve(false);
     }
 
     var now = Date.now();
+
+    /* Automatic calls respect the retry cooldown. Manual calls bypass it. */
+    if (!showResult && historyRetryAfter && now < historyRetryAfter) {
+        historyLastOutcome = 'retry_cooldown';
+
+        writeDiagnostic('HISTORY RETRY COOLDOWN', {
+            mode: mode,
+            remaining_ms: historyRetryAfter - now,
+            failure_count: historyFailureCount
+        });
+
+        return Promise.resolve(false);
+    }
 
     if (!showResult && !premiumNotice &&
         lastHistoryCheck &&
@@ -1527,31 +1641,52 @@ function loadRemoteHistory(options) {
         : null;
 
     var generation = historyRequestGeneration;
+    var currentAuthGeneration = authGeneration;
 
     historyController = controller;
     historyAbortForSave = false;
     historyLastOutcome = 'loading';
+    historyCurrentMode = mode;
     lastHistoryCheck = now;
 
     var started = Date.now();
 
     incrementStatistic('sync_attempts');
+
+    if (showResult) {
+        incrementStatistic('manual_sync_attempts');
+    } else {
+        incrementStatistic('automatic_sync_attempts');
+    }
+
     updateStatistics({
         last_sync_at: new Date().toISOString()
     });
 
     writeDiagnostic('HISTORY LOAD START', {
         endpoint: '/api/history',
-        reason: showResult ? 'manual' :
-            premiumNotice ? 'startup' : 'automatic',
+        reason: mode,
         timeout_ms: GET_TIMEOUT,
-        smart_sync: true
+        smart_sync: true,
+        failure_count: historyFailureCount,
+        retry_cooldown_remaining_ms: Math.max(
+            0,
+            historyRetryAfter - now
+        )
     });
 
     var req = request('/api/history', 'GET', null, controller)
         .then(function (data) {
-            if (generation !== historyRequestGeneration) {
+            if (
+                generation !== historyRequestGeneration ||
+                currentAuthGeneration !== authGeneration
+            ) {
                 historyLastOutcome = 'stale_generation';
+
+                writeDiagnostic('HISTORY RESULT IGNORED', {
+                    reason: 'authentication_generation_changed'
+                });
+
                 return false;
             }
 
@@ -1569,7 +1704,10 @@ function loadRemoteHistory(options) {
                     result = applyRemoteItem(item);
                 } catch (e) {
                     result = makeRestoreResult(
-                        'error', 'unexpected_restore_error', item, e
+                        'error',
+                        'unexpected_restore_error',
+                        item,
+                        e
                     );
                 }
 
@@ -1600,7 +1738,19 @@ function loadRemoteHistory(options) {
             historyLastOutcome = 'success';
             lastSuccessfulHistoryCheck = Date.now();
 
+            /* Reset backoff only after a successful history response. */
+            historyFailureCount = 0;
+            historyRetryAfter = 0;
+            retryCount = 0;
+
             incrementStatistic('sync_successes');
+
+            if (showResult) {
+                incrementStatistic('manual_sync_successes');
+            } else {
+                incrementStatistic('automatic_sync_successes');
+            }
+
             incrementStatistic('restored_total', restored);
             incrementStatistic('skipped_total', skipped);
             incrementStatistic('restore_errors', errors);
@@ -1613,7 +1763,10 @@ function loadRemoteHistory(options) {
                 last_history_count: history.length
             });
 
-            writeDiagnostic('HISTORY LOAD SUCCESS', lastHistoryRestoreSummary);
+            writeDiagnostic('HISTORY LOAD SUCCESS', {
+                mode: mode,
+                summary: lastHistoryRestoreSummary
+            });
 
             if (historyNotifyOnComplete) {
                 if (restored > 0) {
@@ -1667,7 +1820,20 @@ function loadRemoteHistory(options) {
             }
 
             historyLastOutcome = 'failure';
+
             incrementStatistic('sync_failures');
+
+            if (showResult) {
+                incrementStatistic('manual_sync_failures');
+            } else {
+                incrementStatistic('automatic_sync_failures');
+            }
+
+            /* Backoff is independent of the scheduler timer. */
+            historyFailureCount++;
+
+            var retryDelay = getHistoryRetryDelay();
+            historyRetryAfter = Date.now() + retryDelay;
 
             updateStatistics({
                 last_sync_duration_ms: Date.now() - started
@@ -1675,8 +1841,13 @@ function loadRemoteHistory(options) {
 
             writeDiagnostic('HISTORY LOAD FAILURE', {
                 endpoint: '/api/history',
+                mode: mode,
                 error: error.message,
-                timeout: !!error.isTimeout
+                error_name: error.name || '',
+                timeout: !!error.isTimeout,
+                failure_count: historyFailureCount,
+                retry_in_ms: retryDelay,
+                retry_after: new Date(historyRetryAfter).toISOString()
             });
 
             notify(
@@ -1692,6 +1863,7 @@ function loadRemoteHistory(options) {
                 historyLoading = null;
                 historyController = null;
                 historyAbortForSave = false;
+                historyCurrentMode = '';
             }
 
             if (hasQueuedSaves()) {
@@ -1717,6 +1889,16 @@ function scheduleHistorySync(delay) {
 
     if (!initialized || !autoRefreshEnabled() || !enabled()) return;
 
+    var requestedDelay = Math.max(0, Number(delay) || 0);
+
+    /* Do not let the automatic timer bypass history backoff. */
+    if (historyRetryAfter > Date.now()) {
+        requestedDelay = Math.max(
+            requestedDelay,
+            historyRetryAfter - Date.now()
+        );
+    }
+
     syncTimer = setTimeout(function () {
         syncTimer = null;
 
@@ -1729,6 +1911,7 @@ function scheduleHistorySync(delay) {
                 reason: 'pending_local_saves',
                 queue_size: Object.keys(saveQueue).length
             });
+
             return scheduleHistorySync(SYNC_INTERVAL);
         }
 
@@ -1739,16 +1922,20 @@ function scheduleHistorySync(delay) {
                 'preempted',
                 'deferred',
                 'aborted',
-                'skipped_recent_check'
+                'skipped_recent_check',
+                'retry_cooldown'
             ].indexOf(historyLastOutcome) !== -1) {
-                retryCount = 0;
+                if (historyLastOutcome !== 'retry_cooldown') {
+                    retryCount = 0;
+                }
+
                 return scheduleHistorySync(SYNC_INTERVAL);
             }
 
             retryCount++;
             scheduleHistorySync(getRetryDelayForSync());
         });
-    }, delay);
+    }, requestedDelay);
 }
 
 function updateAutomaticRefresh() {
@@ -1794,6 +1981,8 @@ function handleTokenChange() {
     connectionCheckPromise = null;
     lastHistoryCheck = 0;
     lastSuccessfulHistoryCheck = 0;
+    historyFailureCount = 0;
+    historyRetryAfter = 0;
     lastRemoteState = {};
     remoteHashes = {};
 
@@ -1829,8 +2018,8 @@ function verifyToken(showMessage) {
             throw new Error('Токен змінено під час перевірки');
         }
 
+        /* Never include user_id in diagnostic output. */
         writeDiagnostic('AUTH SUCCESS', {
-            user_id: data.user_id || null,
             device_name: data.device_name || null,
             success: data.success
         });
@@ -1847,7 +2036,9 @@ function verifyToken(showMessage) {
             return data;
         });
     }).catch(function (error) {
-        writeDiagnostic('AUTH FAILURE', { error: error.message });
+        writeDiagnostic('AUTH FAILURE', {
+            error: error.message
+        });
 
         if (showMessage) {
             notify(
@@ -1905,6 +2096,7 @@ function checkServer() {
         }
 
         recordHttpOutcome('/api/status', 'GET', error, null, true);
+
         notify(
             'Помилка перевірки сервера: ' + error.message,
             'error',
@@ -1929,15 +2121,29 @@ function showStatistics() {
     var message =
         '<div style="text-align:left;line-height:1.65">' +
         '<b>СТАТИСТИКА СИНХРОНІЗАЦІЇ</b><br><br>' +
-        'Перевірок: <b>' + s.sync_attempts + '</b><br>' +
+
+        'Усього перевірок: <b>' + s.sync_attempts + '</b><br>' +
         'Успішних: <b>' + s.sync_successes + '</b><br>' +
-        'Помилок: <b>' + s.sync_failures + '</b><br>' +
+        'Помилок: <b>' + s.sync_failures + '</b><br><br>' +
+
+        '<b>РУЧНА СИНХРОНІЗАЦІЯ</b><br>' +
+        'Запитів: <b>' + s.manual_sync_attempts + '</b><br>' +
+        'Успішних: <b>' + s.manual_sync_successes + '</b><br>' +
+        'Помилок: <b>' + s.manual_sync_failures + '</b><br><br>' +
+
+        '<b>АВТОМАТИЧНА СИНХРОНІЗАЦІЯ</b><br>' +
+        'Запитів: <b>' + s.automatic_sync_attempts + '</b><br>' +
+        'Успішних: <b>' + s.automatic_sync_successes + '</b><br>' +
+        'Помилок: <b>' + s.automatic_sync_failures + '</b><br><br>' +
+
         'Відновлено записів: <b>' + s.restored_total + '</b><br>' +
         'Пропущено: <b>' + s.skipped_total + '</b><br>' +
         'Помилок відновлення: <b>' + s.restore_errors + '</b><br><br>' +
+
         'Збережень: <b>' + s.save_successes + '</b><br>' +
         'Помилок збереження: <b>' + s.save_failures + '</b><br>' +
         'Повторних спроб: <b>' + s.retry_attempts + '</b><br><br>' +
+
         'Остання перевірка: ' + formatDate(s.last_sync_at) + '<br>' +
         'Остання успішна: ' + formatDate(s.last_success_at) + '<br>' +
         'Час останнього запиту: ' +
@@ -1949,7 +2155,7 @@ function showStatistics() {
     if (Lampa.Noty) {
         Lampa.Noty.show(message, {
             style: 'default',
-            time: 15000
+            time: 18000
         });
     }
 }
@@ -1959,12 +2165,22 @@ function resetStatistics() {
         sync_attempts: 0,
         sync_successes: 0,
         sync_failures: 0,
+
+        manual_sync_attempts: 0,
+        manual_sync_successes: 0,
+        manual_sync_failures: 0,
+
+        automatic_sync_attempts: 0,
+        automatic_sync_successes: 0,
+        automatic_sync_failures: 0,
+
         restored_total: 0,
         skipped_total: 0,
         restore_errors: 0,
         save_successes: 0,
         save_failures: 0,
         retry_attempts: 0,
+
         last_sync_at: null,
         last_success_at: null,
         last_sync_duration_ms: null,
@@ -2046,7 +2262,7 @@ function registerSettings() {
             name: 'lampa_sync_show_statistics',
             type: 'button',
             label: 'Статистика синхронізації',
-            desc: 'Переглянути кількість синхронізацій, відновлень і помилок',
+            desc: 'Переглянути ручну й автоматичну синхронізацію',
             onChange: function () {
                 setTimeout(showStatistics, 100);
             }
@@ -2091,7 +2307,10 @@ function registerSettings() {
             return;
         }
 
-        var param = { name: item.name, type: item.type };
+        var param = {
+            name: item.name,
+            type: item.type
+        };
 
         if ('default' in item) param.default = item.default;
         if ('values' in item) param.values = item.values;
@@ -2162,7 +2381,9 @@ function init() {
         version: VERSION,
         enabled: enabled(),
         token_present: !!getToken(),
-        worker_compatibility: '2.0.2'
+        worker_compatibility: '2.0.2',
+        get_timeout_ms: GET_TIMEOUT,
+        post_timeout_ms: POST_TIMEOUT
     });
 
     if (getToken() && enabled()) {

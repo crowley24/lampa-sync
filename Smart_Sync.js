@@ -6,7 +6,12 @@
  * Timeline Hash Restore
  * Priority Save Queue / Retry / Diagnostics
  *
- * UI update:
+ * Stability update:
+ * - Protects restored remote progress from stale Just+ Player timeline events
+ * - Automatically releases protection when local progress catches up
+ * - Protection expires after 5 minutes
+ *
+ * UI:
  * - Premium graphite / gold history notification
  * - Animated appearance and completion indicator
  * - Restored / skipped / errors counters
@@ -43,6 +48,7 @@ var GET_TIMEOUT = 25000;
 var POST_TIMEOUT = 30000;
 
 var remoteHashes = {};
+var remoteRestoreProtection = {};
 var lastSaved = {};
 var lastLocalSaved = {};
 var lastRemoteState = {};
@@ -381,7 +387,8 @@ function getDiagnostic() {
         active_save_id: activeSaveId || null,
         history_loading: !!historyLoading,
         history_last_outcome: historyLastOutcome,
-        last_history_restore: lastHistoryRestoreSummary
+        last_history_restore: lastHistoryRestoreSummary,
+        remote_restore_protection_count: Object.keys(remoteRestoreProtection).length
     };
 
     return 'LAMPA SYNC ' + VERSION +
@@ -1181,6 +1188,67 @@ function saveTimeline(event) {
 
     if (duration <= 0 || (time < 3 && percent < 95)) return;
 
+    /*
+     * Remote restore protection:
+     * Prevent an older Just+ Player timeline value from overwriting
+     * a newer position that was just restored from the server.
+     */
+    var restoreProtection = remoteRestoreProtection[movieId];
+
+    if (restoreProtection) {
+        var protectionExpired = Date.now() >= restoreProtection.expires;
+        var sameDuration = duration === restoreProtection.duration;
+        var caughtUp = sameDuration &&
+            time >= restoreProtection.time - 5;
+
+        if (protectionExpired) {
+            delete remoteRestoreProtection[movieId];
+
+            writeDiagnostic('REMOTE RESTORE PROTECTION EXPIRED', {
+                movie_id: movieId,
+                restored_time: restoreProtection.time,
+                incoming_time: time,
+                restored_duration: restoreProtection.duration,
+                incoming_duration: duration
+            });
+        } else if (!sameDuration) {
+            delete remoteRestoreProtection[movieId];
+
+            writeDiagnostic('REMOTE RESTORE PROTECTION RELEASED', {
+                movie_id: movieId,
+                reason: 'duration_changed',
+                restored_time: restoreProtection.time,
+                incoming_time: time,
+                restored_duration: restoreProtection.duration,
+                incoming_duration: duration
+            });
+        } else if (caughtUp) {
+            delete remoteRestoreProtection[movieId];
+
+            writeDiagnostic('RESTORED POSITION CAUGHT UP', {
+                movie_id: movieId,
+                restored_time: restoreProtection.time,
+                incoming_time: time,
+                duration: duration,
+                difference_seconds: time - restoreProtection.time
+            });
+        } else {
+            writeDiagnostic('STALE PLAYER POSITION BLOCKED', {
+                movie_id: movieId,
+                restored_time: restoreProtection.time,
+                incoming_time: time,
+                duration: duration,
+                difference_seconds: restoreProtection.time - time,
+                protection_remaining_ms: Math.max(
+                    0, restoreProtection.expires - Date.now()
+                ),
+                reason: 'player_timeline_older_than_remote_restore'
+            });
+
+            return;
+        }
+    }
+
     var signature = [time, duration, Math.floor(percent)].join('_');
 
     if (lastSaved[movieId] === signature) return;
@@ -1335,9 +1403,30 @@ function applyRemoteItem(item) {
     var blockUntil = Date.now() + 5000;
     remoteHashes[hash] = blockUntil;
 
+    /*
+     * Set protection before Timeline.update().
+     * This also covers a synchronous timeline event emitted by Lampa
+     * while the remote position is being applied.
+     */
+    remoteRestoreProtection[movieId] = {
+        time: time,
+        duration: duration,
+        expires: Date.now() + LOCAL_PROTECTION_TIME
+    };
+
     try {
         Lampa.Timeline.update(params);
         lastRemoteState[movieId] = remoteSignature;
+
+        writeDiagnostic('REMOTE RESTORE PROTECTION ACTIVATED', {
+            movie_id: movieId,
+            restored_time: time,
+            duration: duration,
+            protection_ms: LOCAL_PROTECTION_TIME,
+            expires_at: new Date(
+                remoteRestoreProtection[movieId].expires
+            ).toISOString()
+        });
 
         setTimeout(function () {
             if (remoteHashes[hash] === blockUntil) delete remoteHashes[hash];
@@ -1346,6 +1435,7 @@ function applyRemoteItem(item) {
         return makeRestoreResult('restored', 'timeline_updated', item);
     } catch (e) {
         delete remoteHashes[hash];
+        delete remoteRestoreProtection[movieId];
 
         writeDiagnostic('TIMELINE RESTORE FAILURE', {
             movie_id: movieId,

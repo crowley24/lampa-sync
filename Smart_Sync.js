@@ -1,41 +1,48 @@
 
 /**
- * Lampa Sync 1.3.5 Compact
+ * Lampa Sync 1.4.0 Premium Sync
  * Cross-device Watch History
- * Just+ Player Selected Episode Detection
- * Timeline Hash Restore
- * Priority Save Queue / Retry / Diagnostics
  *
- * Stability update:
- * - Protects restored remote progress from stale Just+ Player timeline events
- * - Automatically releases protection when local progress catches up
- * - Protection expires after 5 minutes
+ * Based on Lampa Sync 1.3.5 Compact
  *
- * UI:
- * - Premium graphite / gold history notification
- * - Animated appearance and completion indicator
- * - Restored / skipped / errors counters
+ * NEW:
+ * - Smart Sync: request deduplication and save-priority protection
+ * - Sync Statistics: persistent synchronization statistics
+ * - Diagnostic Export: full JSON report download / clipboard fallback
+ * - Premium Sync Indicator: compact graphite / gold success notification
+ * - Silent successful background saves
+ * - Improved enable / disable and token-change handling
+ *
+ * PRESERVED:
+ * - Worker API 2.0.2 compatibility
+ * - Just+ Player selected episode detection
+ * - Timeline hash restore
+ * - Priority Save Queue / Retry
+ * - Local progress protection
+ * - Request diagnostics and timeouts
  */
 (function () {
 'use strict';
 
-if (window.lampa_sync_plugin_135) return;
-window.lampa_sync_plugin_135 = true;
+if (window.lampa_sync_plugin_140) return;
+window.lampa_sync_plugin_140 = true;
 
 var API = 'https://lampa-sync-api.unclezhenya24.workers.dev';
 var COMPONENT = 'lampa_sync';
-var VERSION = '1.3.5';
+var VERSION = '1.4.0';
 
 var KEYS = {
     token: 'lampa_sync_token',
     enabled: 'lampa_sync_enabled',
     autoRefresh: 'lampa_sync_auto_refresh',
     diagnosticBtn: 'lampa_sync_copy_diagnostic',
+    diagnosticExport: 'lampa_sync_export_diagnostic',
     diagnosticData: 'lampa_sync_diagnostic_data',
     checkConn: 'lampa_sync_check_connection',
     checkServer: 'lampa_sync_check_server',
     metrics: 'lampa_sync_diagnostic_metrics',
-    errors: 'lampa_sync_diagnostic_errors'
+    errors: 'lampa_sync_diagnostic_errors',
+    statistics: 'lampa_sync_statistics'
 };
 
 var SYNC_INTERVAL = 120000;
@@ -47,8 +54,15 @@ var SAVE_RETRY_MAX = 180000;
 var GET_TIMEOUT = 25000;
 var POST_TIMEOUT = 30000;
 
+/* Smart Sync */
+var MIN_HISTORY_INTERVAL = 30000;
+var lastHistoryCheck = 0;
+var lastSuccessfulHistoryCheck = 0;
+var historyRequestGeneration = 0;
+var authGeneration = 0;
+
+/* Runtime state */
 var remoteHashes = {};
-var remoteRestoreProtection = {};
 var lastSaved = {};
 var lastLocalSaved = {};
 var lastRemoteState = {};
@@ -70,6 +84,7 @@ var historyController = null;
 var historyAbortForSave = false;
 var historyLastOutcome = '';
 var historyNotifyOnComplete = false;
+var historyNoticeRequested = false;
 
 var connectionCheckPromise = null;
 var syncTimer = null;
@@ -79,11 +94,28 @@ var lastRequestMetrics = {};
 var recentErrors = [];
 var lastHistoryRestoreSummary = null;
 var playlistDiagnosticSignature = '';
+var lastStartupNoticeAt = 0;
+var toastTimer = null;
+var toastElement = null;
 
-/* History notification UI */
-var historyToastNode = null;
-var historyToastTimer = null;
-var historyToastStyleReady = false;
+var statistics = {
+    sync_attempts: 0,
+    sync_successes: 0,
+    sync_failures: 0,
+    restored_total: 0,
+    skipped_total: 0,
+    restore_errors: 0,
+    save_successes: 0,
+    save_failures: 0,
+    retry_attempts: 0,
+    last_sync_at: null,
+    last_success_at: null,
+    last_sync_duration_ms: null,
+    last_api_latency_ms: null,
+    last_restored_count: 0,
+    last_history_count: 0,
+    started_at: new Date().toISOString()
+};
 
 function notify(message, style, time) {
     if (window.Lampa && Lampa.Noty) {
@@ -93,224 +125,6 @@ function notify(message, style, time) {
         });
     }
     console.log('[Lampa Sync]', message);
-}
-
-/*
- * Compact graphite / gold history update notification.
- * Used only after successful history loading.
- */
-function showHistoryUpdate(summary) {
-    if (!document || !document.body) return;
-
-    summary = summary || {};
-
-    var total = Number(summary.total) || 0;
-    var restored = Number(summary.restored) || 0;
-    var skipped = Number(summary.skipped) || 0;
-    var errors = Number(summary.errors) || 0;
-
-    if (!historyToastStyleReady) {
-        var style = document.createElement('style');
-
-        style.id = 'lampa-sync-history-toast-style';
-        style.textContent = [
-            '.ls135-toast{',
-                'position:fixed;',
-                'z-index:999999;',
-                'right:28px;',
-                'bottom:28px;',
-                'width:390px;',
-                'max-width:calc(100vw - 36px);',
-                'box-sizing:border-box;',
-                'padding:17px 19px 15px;',
-                'border:1px solid rgba(211,170,91,.38);',
-                'border-radius:13px;',
-                'background:linear-gradient(145deg,#242424 0%,#151515 100%);',
-                'color:#f4f0e8;',
-                'box-shadow:0 12px 42px rgba(0,0,0,.48),0 0 20px rgba(190,145,65,.09);',
-                'font-family:Arial,sans-serif;',
-                'opacity:0;',
-                'transform:translateY(14px) scale(.98);',
-                'transition:opacity .28s ease,transform .28s ease;',
-                'pointer-events:none;',
-            '}',
-            '.ls135-toast.ls135-show{',
-                'opacity:1;',
-                'transform:translateY(0) scale(1);',
-            '}',
-            '.ls135-toast-head{',
-                'display:flex;',
-                'align-items:center;',
-                'gap:11px;',
-                'margin-bottom:12px;',
-            '}',
-            '.ls135-toast-icon{',
-                'width:34px;',
-                'height:34px;',
-                'flex:0 0 34px;',
-                'display:flex;',
-                'align-items:center;',
-                'justify-content:center;',
-                'border-radius:10px;',
-                'background:rgba(202,164,91,.13);',
-                'color:#d9b36d;',
-            '}',
-            '.ls135-toast-icon svg{width:20px;height:20px;}',
-            '.ls135-toast-title{',
-                'font-size:14px;',
-                'font-weight:700;',
-                'letter-spacing:1.1px;',
-                'color:#e5c486;',
-                'text-transform:uppercase;',
-            '}',
-            '.ls135-toast-subtitle{',
-                'margin-top:4px;',
-                'font-size:12px;',
-                'color:#aaa49a;',
-            '}',
-            '.ls135-toast-stats{',
-                'display:grid;',
-                'grid-template-columns:repeat(3,1fr);',
-                'gap:8px;',
-                'margin-top:13px;',
-            '}',
-            '.ls135-toast-stat{',
-                'padding:10px 7px 9px;',
-                'border:1px solid rgba(255,255,255,.065);',
-                'border-radius:8px;',
-                'background:rgba(255,255,255,.035);',
-                'text-align:center;',
-            '}',
-            '.ls135-toast-number{',
-                'font-size:21px;',
-                'font-weight:700;',
-                'line-height:1.2;',
-                'color:#e5c486;',
-                'font-variant-numeric:tabular-nums;',
-            '}',
-            '.ls135-toast-number.muted{color:#b9b5ad;}',
-            '.ls135-toast-number.error{color:#df8580;}',
-            '.ls135-toast-label{',
-                'margin-top:4px;',
-                'font-size:10px;',
-                'letter-spacing:.45px;',
-                'color:#99948b;',
-                'text-transform:uppercase;',
-            '}',
-            '.ls135-toast-progress{',
-                'height:2px;',
-                'margin-top:14px;',
-                'overflow:hidden;',
-                'border-radius:2px;',
-                'background:rgba(255,255,255,.08);',
-            '}',
-            '.ls135-toast-progress:after{',
-                'content:"";',
-                'display:block;',
-                'width:100%;',
-                'height:100%;',
-                'background:linear-gradient(90deg,#8f6c35,#e4c17c,#8f6c35);',
-                'transform-origin:left;',
-                'animation:ls135-progress 5.8s linear forwards;',
-            '}',
-            '@keyframes ls135-progress{',
-                'from{transform:scaleX(1)}',
-                'to{transform:scaleX(0)}',
-            '}',
-            '@media(max-width:600px){',
-                '.ls135-toast{',
-                    'right:12px;',
-                    'bottom:12px;',
-                    'width:calc(100vw - 24px);',
-                    'max-width:none;',
-                '}',
-            '}'
-        ].join('');
-
-        document.head.appendChild(style);
-        historyToastStyleReady = true;
-    }
-
-    if (historyToastTimer) {
-        clearTimeout(historyToastTimer);
-        historyToastTimer = null;
-    }
-
-    if (historyToastNode && historyToastNode.parentNode) {
-        historyToastNode.parentNode.removeChild(historyToastNode);
-    }
-
-    var node = document.createElement('div');
-    node.className = 'ls135-toast';
-
-    var title = restored > 0
-        ? 'Історію оновлено'
-        : 'Історію перевірено';
-
-    var subtitle = restored > 0
-        ? 'Прогрес відновлено з інших пристроїв'
-        : 'Нових записів для відновлення немає';
-
-    node.innerHTML =
-        '<div class="ls135-toast-head">' +
-            '<div class="ls135-toast-icon">' +
-                '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">' +
-                    '<path d="M20 7v5h-5"/>' +
-                    '<path d="M4 17v-5h5"/>' +
-                    '<path d="M5.6 9A7 7 0 0 1 18 6l2 6"/>' +
-                    '<path d="M18.4 15A7 7 0 0 1 6 18l-2-6"/>' +
-                '</svg>' +
-            '</div>' +
-            '<div>' +
-                '<div class="ls135-toast-title"></div>' +
-                '<div class="ls135-toast-subtitle"></div>' +
-            '</div>' +
-        '</div>' +
-        '<div class="ls135-toast-stats">' +
-            '<div class="ls135-toast-stat">' +
-                '<div class="ls135-toast-number" data-value="restored"></div>' +
-                '<div class="ls135-toast-label">Відновлено</div>' +
-            '</div>' +
-            '<div class="ls135-toast-stat">' +
-                '<div class="ls135-toast-number muted" data-value="skipped"></div>' +
-                '<div class="ls135-toast-label">Пропущено</div>' +
-            '</div>' +
-            '<div class="ls135-toast-stat">' +
-                '<div class="ls135-toast-number error" data-value="errors"></div>' +
-                '<div class="ls135-toast-label">Помилки</div>' +
-            '</div>' +
-        '</div>' +
-        '<div class="ls135-toast-progress"></div>';
-
-    node.querySelector('.ls135-toast-title').textContent = title;
-    node.querySelector('.ls135-toast-subtitle').textContent =
-        subtitle + ' · Усього: ' + total;
-
-    node.querySelector('[data-value="restored"]').textContent = restored;
-    node.querySelector('[data-value="skipped"]').textContent = skipped;
-    node.querySelector('[data-value="errors"]').textContent = errors;
-
-    document.body.appendChild(node);
-    historyToastNode = node;
-
-    requestAnimationFrame(function () {
-        if (historyToastNode === node) {
-            node.classList.add('ls135-show');
-        }
-    });
-
-    historyToastTimer = setTimeout(function () {
-        if (historyToastNode !== node) return;
-
-        node.classList.remove('ls135-show');
-
-        setTimeout(function () {
-            if (node.parentNode) node.parentNode.removeChild(node);
-            if (historyToastNode === node) historyToastNode = null;
-        }, 350);
-
-        historyToastTimer = null;
-    }, 6000);
 }
 
 function enabled() {
@@ -344,16 +158,78 @@ function writeStorage(key, value) {
     } catch (e) {}
 }
 
+function saveStatistics() {
+    writeStorage(KEYS.statistics, statistics);
+}
+
+function loadStatistics() {
+    var stored = readStorage(KEYS.statistics, {});
+
+    if (!stored || typeof stored !== 'object' || Array.isArray(stored)) {
+        return;
+    }
+
+    Object.keys(statistics).forEach(function (key) {
+        if (stored[key] !== undefined) statistics[key] = stored[key];
+    });
+}
+
+function updateStatistics(values) {
+    Object.keys(values || {}).forEach(function (key) {
+        statistics[key] = values[key];
+    });
+    saveStatistics();
+}
+
+function incrementStatistic(key, amount) {
+    statistics[key] = (Number(statistics[key]) || 0) +
+        (Number(amount) || 1);
+    saveStatistics();
+}
+
 function safeStringify(value) {
     try {
         return JSON.stringify(value, function (key, item) {
-            if (/token|password|authorization|secret/i.test(key)) {
+            if (/token|password|authorization|secret|credential/i.test(key)) {
                 return '[приховано]';
             }
-            return typeof item === 'function' ? '[function]' : item;
+
+            if (typeof item === 'function') return '[function]';
+
+            if (typeof item === 'string' &&
+                /^https?:\/\//i.test(item)) {
+                return sanitizeUrl(item);
+            }
+
+            return item;
         }, 2);
     } catch (e) {
         return String(value);
+    }
+}
+
+function sanitizeUrl(value) {
+    try {
+        var url = new URL(value);
+        var sensitive = /token|key|secret|auth|password|session|code/i;
+
+        var keys = [];
+        url.searchParams.forEach(function (v, k) {
+            keys.push(k);
+        });
+
+        keys.forEach(function (key) {
+            if (sensitive.test(key)) {
+                url.searchParams.set(key, '[приховано]');
+            }
+        });
+
+        return url.toString();
+    } catch (e) {
+        return String(value).replace(
+            /([?&](?:token|key|secret|auth|password|session|code)=)[^&]*/ig,
+            '$1[приховано]'
+        );
     }
 }
 
@@ -365,38 +241,88 @@ function writeDiagnostic(name, details) {
         'LAMPA SYNC ' + VERSION +
         ' DIAGNOSTICS\n============================\n\n' +
         entry + String(readStorage(KEYS.diagnosticData, '') || '')
-    ).substring(0, 16000));
+    ).substring(0, 24000));
 
     console.log('[Lampa Sync] Diagnostic:', name, details || {});
 }
 
-function getDiagnostic() {
-    var summary = {
+function getStatisticsSummary() {
+    return {
+        sync_attempts: statistics.sync_attempts,
+        sync_successes: statistics.sync_successes,
+        sync_failures: statistics.sync_failures,
+        restored_total: statistics.restored_total,
+        skipped_total: statistics.skipped_total,
+        restore_errors: statistics.restore_errors,
+        save_successes: statistics.save_successes,
+        save_failures: statistics.save_failures,
+        retry_attempts: statistics.retry_attempts,
+        last_sync_at: statistics.last_sync_at,
+        last_success_at: statistics.last_success_at,
+        last_sync_duration_ms: statistics.last_sync_duration_ms,
+        last_api_latency_ms: statistics.last_api_latency_ms,
+        last_restored_count: statistics.last_restored_count,
+        last_history_count: statistics.last_history_count
+    };
+}
+
+function getDiagnosticObject() {
+    return {
+        report: 'Lampa Sync Diagnostic Export',
+        generated_at: new Date().toISOString(),
         plugin_version: VERSION,
         api: API,
-        enabled: enabled(),
-        token_present: !!getToken(),
-        automatic_refresh_enabled: autoRefreshEnabled(),
-        automatic_refresh_interval_ms: SYNC_INTERVAL,
-        get_timeout_ms: GET_TIMEOUT,
-        post_timeout_ms: POST_TIMEOUT,
+        worker_compatibility: '2.0.2',
+        settings: {
+            enabled: enabled(),
+            token_present: !!getToken(),
+            automatic_refresh_enabled: autoRefreshEnabled(),
+            automatic_refresh_interval_ms: SYNC_INTERVAL,
+            minimum_history_interval_ms: MIN_HISTORY_INTERVAL,
+            get_timeout_ms: GET_TIMEOUT,
+            post_timeout_ms: POST_TIMEOUT
+        },
+        runtime: {
+            initialized: initialized,
+            history_loading: !!historyLoading,
+            history_last_outcome: historyLastOutcome,
+            last_history_check: lastHistoryCheck || null,
+            last_successful_history_check: lastSuccessfulHistoryCheck || null,
+            save_queue_size: Object.keys(saveQueue).length,
+            save_queue_ids: Object.keys(saveQueue),
+            save_running: saveRunning,
+            active_save_id: activeSaveId || null,
+            retry_count: retryCount,
+            save_retry_count: saveRetryCount,
+            pending_save_count: Object.keys(pendingSaves).length,
+            local_changes_count: Object.keys(localChanges).length
+        },
+        statistics: getStatisticsSummary(),
         last_requests: lastRequestMetrics,
         recent_errors: recentErrors,
-        save_queue_size: Object.keys(saveQueue).length,
-        save_running: saveRunning,
-        active_save_id: activeSaveId || null,
-        history_loading: !!historyLoading,
-        history_last_outcome: historyLastOutcome,
-        last_history_restore: lastHistoryRestoreSummary,
-        remote_restore_protection_count: Object.keys(remoteRestoreProtection).length
+        last_history_restore: lastHistoryRestoreSummary
     };
+}
 
+function getDiagnostic() {
     return 'LAMPA SYNC ' + VERSION +
         ' — ПОВНА ДІАГНОСТИКА\n' +
         '============================================\n\n' +
-        'ПОТОЧНИЙ СТАН:\n' + safeStringify(summary) +
+        safeStringify(getDiagnosticObject()) +
         '\n\nЖУРНАЛ ПОДІЙ:\n============================================\n\n' +
         String(readStorage(KEYS.diagnosticData, '') || '');
+}
+
+function copyText(text, successMessage) {
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+        navigator.clipboard.writeText(text).then(function () {
+            notify(successMessage || 'Скопійовано', 'success');
+        }).catch(function () {
+            copyDiagnosticFallback(text);
+        });
+    } else {
+        copyDiagnosticFallback(text);
+    }
 }
 
 function copyDiagnosticFallback(text) {
@@ -420,16 +346,177 @@ function copyDiagnosticFallback(text) {
 }
 
 function copyDiagnostic() {
-    var text = getDiagnostic();
+    copyText(getDiagnostic(), 'Діагностику скопійовано');
+}
 
-    if (navigator.clipboard && navigator.clipboard.writeText) {
-        navigator.clipboard.writeText(text).then(function () {
-            notify('Діагностику скопійовано', 'success');
-        }).catch(function () {
-            copyDiagnosticFallback(text);
+function exportDiagnostic() {
+    var report = {
+        diagnostic: getDiagnosticObject(),
+        event_log: String(readStorage(KEYS.diagnosticData, '') || ''),
+        exported_at: new Date().toISOString()
+    };
+
+    var content = JSON.stringify(report, null, 2);
+    var blob;
+    var url;
+    var link;
+
+    try {
+        blob = new Blob([content], {
+            type: 'application/json;charset=utf-8'
         });
+
+        if (window.URL && URL.createObjectURL) {
+            url = URL.createObjectURL(blob);
+            link = document.createElement('a');
+            link.href = url;
+            link.download = 'lampa-sync-diagnostic-' +
+                new Date().toISOString().replace(/[:.]/g, '-') + '.json';
+            link.style.display = 'none';
+
+            document.body.appendChild(link);
+            link.click();
+            link.remove();
+
+            setTimeout(function () {
+                try { URL.revokeObjectURL(url); } catch (e) {}
+            }, 30000);
+
+            writeDiagnostic('DIAGNOSTIC EXPORT', {
+                method: 'json_download',
+                size: content.length
+            });
+
+            notify('Звіт діагностики сформовано', 'success');
+            return;
+        }
+    } catch (e) {
+        writeDiagnostic('DIAGNOSTIC EXPORT FAILURE', {
+            error: e.message || String(e)
+        });
+    }
+
+    copyText(content, 'Звіт скопійовано в буфер обміну');
+}
+
+function showPremiumNotice(title, subtitle, type) {
+    if (!document || !document.body) return;
+
+    if (toastTimer) {
+        clearTimeout(toastTimer);
+        toastTimer = null;
+    }
+
+    if (toastElement && toastElement.parentNode) {
+        toastElement.parentNode.removeChild(toastElement);
+    }
+
+    var success = type !== 'error';
+    var accent = success ? '#d8b66a' : '#e18b75';
+    var symbol = success ? '✓' : '!';
+
+    var node = document.createElement('div');
+    node.className = 'lampa-sync-premium-toast';
+
+    node.innerHTML =
+        '<div class="lsp-icon">' + symbol + '</div>' +
+        '<div class="lsp-content">' +
+            '<div class="lsp-title"></div>' +
+            '<div class="lsp-subtitle"></div>' +
+        '</div>' +
+        '<div class="lsp-line"></div>';
+
+    node.querySelector('.lsp-title').textContent = title;
+    node.querySelector('.lsp-subtitle').textContent = subtitle;
+
+    node.style.setProperty('--lsp-accent', accent);
+
+    var style = document.getElementById('lampa-sync-premium-style');
+
+    if (!style) {
+        style = document.createElement('style');
+        style.id = 'lampa-sync-premium-style';
+        style.textContent =
+            '.lampa-sync-premium-toast{' +
+                'position:fixed;z-index:9999999;top:24px;right:24px;' +
+                'display:flex;align-items:center;gap:13px;' +
+                'min-width:245px;max-width:calc(100vw - 36px);' +
+                'padding:13px 17px 15px 14px;' +
+                'background:linear-gradient(145deg,#242424,#151515);' +
+                'border:1px solid rgba(216,182,106,.35);' +
+                'border-radius:12px;color:#f5f0e5;' +
+                'box-shadow:0 10px 38px rgba(0,0,0,.38);' +
+                'font-family:Arial,sans-serif;opacity:0;' +
+                'transform:translateY(-9px);' +
+                'transition:opacity .28s ease,transform .28s ease;' +
+                'pointer-events:none;overflow:hidden}' +
+            '.lampa-sync-premium-toast.lsp-visible{' +
+                'opacity:1;transform:translateY(0)}' +
+            '.lampa-sync-premium-toast.lsp-hide{' +
+                'opacity:0;transform:translateY(-7px)}' +
+            '.lampa-sync-premium-toast .lsp-icon{' +
+                'width:31px;height:31px;flex:0 0 31px;' +
+                'border:1px solid var(--lsp-accent);' +
+                'border-radius:50%;display:flex;align-items:center;' +
+                'justify-content:center;color:var(--lsp-accent);' +
+                'font-size:18px;font-weight:bold}' +
+            '.lampa-sync-premium-toast .lsp-content{' +
+                'min-width:0;display:flex;flex-direction:column;gap:4px}' +
+            '.lampa-sync-premium-toast .lsp-title{' +
+                'font-size:11px;letter-spacing:1.4px;' +
+                'font-weight:bold;color:var(--lsp-accent)}' +
+            '.lampa-sync-premium-toast .lsp-subtitle{' +
+                'font-size:12px;color:#e2ded5;line-height:1.35}' +
+            '.lampa-sync-premium-toast .lsp-line{' +
+                'position:absolute;bottom:0;left:0;height:2px;width:100%;' +
+                'background:var(--lsp-accent);transform-origin:left;' +
+                'animation:lsp-progress 3.2s linear forwards}' +
+            '@keyframes lsp-progress{' +
+                'from{transform:scaleX(1)}to{transform:scaleX(0)}}' +
+            '@media(max-width:600px){' +
+                '.lampa-sync-premium-toast{top:14px;right:12px;left:12px;' +
+                'min-width:0;max-width:none}}';
+        document.head.appendChild(style);
+    }
+
+    document.body.appendChild(node);
+    toastElement = node;
+
+    requestAnimationFrame(function () {
+        node.classList.add('lsp-visible');
+    });
+
+    toastTimer = setTimeout(function () {
+        if (!node.parentNode) return;
+
+        node.classList.remove('lsp-visible');
+        node.classList.add('lsp-hide');
+
+        setTimeout(function () {
+            if (node.parentNode) node.parentNode.removeChild(node);
+            if (toastElement === node) toastElement = null;
+        }, 350);
+    }, 3300);
+}
+
+function showSyncSuccess(summary) {
+    var now = Date.now();
+
+    if (now - lastStartupNoticeAt < 5000) return;
+    lastStartupNoticeAt = now;
+
+    if (summary && summary.restored > 0) {
+        showPremiumNotice(
+            'SYNC COMPLETE',
+            'Історію перегляду синхронізовано',
+            'success'
+        );
     } else {
-        copyDiagnosticFallback(text);
+        showPremiumNotice(
+            'SYNC COMPLETE',
+            'Історія перегляду актуальна',
+            'success'
+        );
     }
 }
 
@@ -506,6 +593,7 @@ function fetchJson(url, options, timeout, externalController) {
     return new Promise(function (resolve, reject) {
         var finished = false;
         var started = Date.now();
+        var timedOut = false;
         var controller = externalController ||
             (typeof AbortController !== 'undefined'
                 ? new AbortController()
@@ -514,7 +602,11 @@ function fetchJson(url, options, timeout, externalController) {
         if (controller) options.signal = controller.signal;
 
         var timer = setTimeout(function () {
-            var error = new Error('Час очікування відповіді сервера вичерпано');
+            timedOut = true;
+
+            var error = new Error(
+                'Час очікування відповіді сервера вичерпано'
+            );
             error.name = 'TimeoutError';
             error.isTimeout = true;
 
@@ -534,6 +626,8 @@ function fetchJson(url, options, timeout, externalController) {
                 if (!error.responseTimeMs) {
                     error.responseTimeMs = Date.now() - started;
                 }
+
+                if (timedOut) error.isTimeout = true;
                 reject(error);
             } else {
                 resolve(result);
@@ -595,10 +689,12 @@ function request(path, method, body, controller) {
         return Promise.reject(new Error('Токен не введено'));
     }
 
+    var token = getToken();
+
     var options = {
         method: method,
         headers: {
-            'Authorization': 'Bearer ' + getToken(),
+            'Authorization': 'Bearer ' + token,
             'Content-Type': 'application/json'
         },
         cache: 'no-store'
@@ -679,10 +775,6 @@ function parseEpisodeUrl(url) {
         : { season: 0, episode: 0 };
 }
 
-/*
- * Just+ Player: використовуємо тільки один selected=true.
- * Якщо активний елемент не визначено однозначно — не вгадуємо.
- */
 function getPlayerPlaylistEpisode() {
     try {
         if (!Lampa.PlayerPlaylist ||
@@ -1064,6 +1156,7 @@ function drainSaveQueue() {
         if (!saveQueue[movieId]) delete pendingSaves[movieId];
 
         saveRetryCount = 0;
+        incrementStatistic('save_successes');
 
         writeDiagnostic('TIMELINE SAVE SUCCESS', {
             movie_id: movieId,
@@ -1072,7 +1165,7 @@ function drainSaveQueue() {
             remaining_queue: Object.keys(saveQueue).length
         });
 
-        notify('Прогрес збережено: ' + getTitle(), 'success');
+        /* Успішне збереження працює тихо — без Noty. */
 
         if (hasQueuedSaves()) {
             scheduleSaveDrain(immediateSaveRequested ? 0 : 100);
@@ -1085,6 +1178,8 @@ function drainSaveQueue() {
         activeSaveSignature = '';
 
         item.attempts = (item.attempts || 0) + 1;
+        incrementStatistic('save_failures');
+        incrementStatistic('retry_attempts');
 
         var queued = saveQueue[movieId];
 
@@ -1118,7 +1213,11 @@ function drainSaveQueue() {
             error: error.message
         });
 
-        notify('Не вдалося зберегти прогрес. Повторимо автоматично.', 'error');
+        notify(
+            'Не вдалося зберегти прогрес. Повторимо автоматично.',
+            'error',
+            7000
+        );
 
         if (!saveRetryTimer) {
             saveRetryTimer = setTimeout(function () {
@@ -1187,67 +1286,6 @@ function saveTimeline(event) {
     var percent = Number(road.percent) || 0;
 
     if (duration <= 0 || (time < 3 && percent < 95)) return;
-
-    /*
-     * Remote restore protection:
-     * Prevent an older Just+ Player timeline value from overwriting
-     * a newer position that was just restored from the server.
-     */
-    var restoreProtection = remoteRestoreProtection[movieId];
-
-    if (restoreProtection) {
-        var protectionExpired = Date.now() >= restoreProtection.expires;
-        var sameDuration = duration === restoreProtection.duration;
-        var caughtUp = sameDuration &&
-            time >= restoreProtection.time - 5;
-
-        if (protectionExpired) {
-            delete remoteRestoreProtection[movieId];
-
-            writeDiagnostic('REMOTE RESTORE PROTECTION EXPIRED', {
-                movie_id: movieId,
-                restored_time: restoreProtection.time,
-                incoming_time: time,
-                restored_duration: restoreProtection.duration,
-                incoming_duration: duration
-            });
-        } else if (!sameDuration) {
-            delete remoteRestoreProtection[movieId];
-
-            writeDiagnostic('REMOTE RESTORE PROTECTION RELEASED', {
-                movie_id: movieId,
-                reason: 'duration_changed',
-                restored_time: restoreProtection.time,
-                incoming_time: time,
-                restored_duration: restoreProtection.duration,
-                incoming_duration: duration
-            });
-        } else if (caughtUp) {
-            delete remoteRestoreProtection[movieId];
-
-            writeDiagnostic('RESTORED POSITION CAUGHT UP', {
-                movie_id: movieId,
-                restored_time: restoreProtection.time,
-                incoming_time: time,
-                duration: duration,
-                difference_seconds: time - restoreProtection.time
-            });
-        } else {
-            writeDiagnostic('STALE PLAYER POSITION BLOCKED', {
-                movie_id: movieId,
-                restored_time: restoreProtection.time,
-                incoming_time: time,
-                duration: duration,
-                difference_seconds: restoreProtection.time - time,
-                protection_remaining_ms: Math.max(
-                    0, restoreProtection.expires - Date.now()
-                ),
-                reason: 'player_timeline_older_than_remote_restore'
-            });
-
-            return;
-        }
-    }
 
     var signature = [time, duration, Math.floor(percent)].join('_');
 
@@ -1403,30 +1441,9 @@ function applyRemoteItem(item) {
     var blockUntil = Date.now() + 5000;
     remoteHashes[hash] = blockUntil;
 
-    /*
-     * Set protection before Timeline.update().
-     * This also covers a synchronous timeline event emitted by Lampa
-     * while the remote position is being applied.
-     */
-    remoteRestoreProtection[movieId] = {
-        time: time,
-        duration: duration,
-        expires: Date.now() + LOCAL_PROTECTION_TIME
-    };
-
     try {
         Lampa.Timeline.update(params);
         lastRemoteState[movieId] = remoteSignature;
-
-        writeDiagnostic('REMOTE RESTORE PROTECTION ACTIVATED', {
-            movie_id: movieId,
-            restored_time: time,
-            duration: duration,
-            protection_ms: LOCAL_PROTECTION_TIME,
-            expires_at: new Date(
-                remoteRestoreProtection[movieId].expires
-            ).toISOString()
-        });
 
         setTimeout(function () {
             if (remoteHashes[hash] === blockUntil) delete remoteHashes[hash];
@@ -1435,7 +1452,6 @@ function applyRemoteItem(item) {
         return makeRestoreResult('restored', 'timeline_updated', item);
     } catch (e) {
         delete remoteHashes[hash];
-        delete remoteRestoreProtection[movieId];
 
         writeDiagnostic('TIMELINE RESTORE FAILURE', {
             movie_id: movieId,
@@ -1446,11 +1462,32 @@ function applyRemoteItem(item) {
     }
 }
 
-function loadRemoteHistory(showResult) {
+/*
+ * Smart Sync:
+ * - no duplicate concurrent history requests;
+ * - do not GET while local saves are waiting;
+ * - avoid too-frequent repeat checks;
+ * - already applied remote states are ignored.
+ *
+ * Worker 2.0.2 does not expose a history revision / ETag endpoint.
+ * Therefore cross-device changes still require a periodic history GET.
+ */
+function loadRemoteHistory(options) {
+    options = options || {};
+
+    if (options === true) options = { manual: true };
+    if (options === false) options = {};
+
+    var showResult = !!options.manual;
+    var premiumNotice = !!options.premiumNotice;
+
     if (showResult) historyNotifyOnComplete = true;
+    if (premiumNotice) historyNoticeRequested = true;
 
     if (!isReadyForSync()) {
         historyLastOutcome = 'disabled';
+        historyNotifyOnComplete = false;
+        historyNoticeRequested = false;
         return Promise.resolve(false);
     }
 
@@ -1460,30 +1497,65 @@ function loadRemoteHistory(showResult) {
         return Promise.resolve(false);
     }
 
-    if (historyLoading) return historyLoading;
+    if (historyLoading) {
+        if (showResult) historyNotifyOnComplete = true;
+        if (premiumNotice) historyNoticeRequested = true;
+        return historyLoading;
+    }
 
     if (saveRunning || hasQueuedSaves()) {
         historyLastOutcome = 'deferred';
+        writeDiagnostic('SMART SYNC DEFERRED', {
+            reason: 'local_save_priority',
+            queue_size: Object.keys(saveQueue).length,
+            save_running: saveRunning
+        });
         return Promise.resolve(false);
+    }
+
+    var now = Date.now();
+
+    if (!showResult && !premiumNotice &&
+        lastHistoryCheck &&
+        now - lastHistoryCheck < MIN_HISTORY_INTERVAL) {
+        historyLastOutcome = 'skipped_recent_check';
+        return Promise.resolve(true);
     }
 
     var controller = typeof AbortController !== 'undefined'
         ? new AbortController()
         : null;
 
+    var generation = historyRequestGeneration;
+
     historyController = controller;
     historyAbortForSave = false;
     historyLastOutcome = 'loading';
+    lastHistoryCheck = now;
+
+    var started = Date.now();
+
+    incrementStatistic('sync_attempts');
+    updateStatistics({
+        last_sync_at: new Date().toISOString()
+    });
 
     writeDiagnostic('HISTORY LOAD START', {
         endpoint: '/api/history',
-        reason: showResult ? 'manual' : 'automatic_or_startup',
-        timeout_ms: GET_TIMEOUT
+        reason: showResult ? 'manual' :
+            premiumNotice ? 'startup' : 'automatic',
+        timeout_ms: GET_TIMEOUT,
+        smart_sync: true
     });
 
     var req = request('/api/history', 'GET', null, controller)
         .then(function (data) {
-            var history = data.history || [];
+            if (generation !== historyRequestGeneration) {
+                historyLastOutcome = 'stale_generation';
+                return false;
+            }
+
+            var history = Array.isArray(data.history) ? data.history : [];
             var restored = 0;
             var skipped = 0;
             var errors = 0;
@@ -1512,6 +1584,7 @@ function loadRemoteHistory(showResult) {
             });
 
             var metrics = lastRequestMetrics['/api/history'] || {};
+            var duration = Date.now() - started;
 
             lastHistoryRestoreSummary = {
                 total: history.length,
@@ -1525,17 +1598,51 @@ function loadRemoteHistory(showResult) {
             };
 
             historyLastOutcome = 'success';
+            lastSuccessfulHistoryCheck = Date.now();
+
+            incrementStatistic('sync_successes');
+            incrementStatistic('restored_total', restored);
+            incrementStatistic('skipped_total', skipped);
+            incrementStatistic('restore_errors', errors);
+
+            updateStatistics({
+                last_success_at: new Date().toISOString(),
+                last_sync_duration_ms: duration,
+                last_api_latency_ms: metrics.response_time_ms || null,
+                last_restored_count: restored,
+                last_history_count: history.length
+            });
+
             writeDiagnostic('HISTORY LOAD SUCCESS', lastHistoryRestoreSummary);
 
-            if (restored > 0 || historyNotifyOnComplete) {
-                showHistoryUpdate(lastHistoryRestoreSummary);
+            if (historyNotifyOnComplete) {
+                if (restored > 0) {
+                    notify(
+                        'Синхронізовано: ' + restored + ' нових записів',
+                        'success'
+                    );
+                } else {
+                    notify(
+                        history.length
+                            ? 'Історія перевірена. Нового прогресу немає.'
+                            : 'Історія перегляду поки порожня.',
+                        'success'
+                    );
+                }
+            }
+
+            if (historyNoticeRequested) {
+                showSyncSuccess(lastHistoryRestoreSummary);
             }
 
             historyNotifyOnComplete = false;
+            historyNoticeRequested = false;
+
             return true;
         })
         .catch(function (error) {
             historyNotifyOnComplete = false;
+            historyNoticeRequested = false;
 
             if (historyAbortForSave) {
                 historyLastOutcome = 'preempted';
@@ -1560,6 +1667,11 @@ function loadRemoteHistory(showResult) {
             }
 
             historyLastOutcome = 'failure';
+            incrementStatistic('sync_failures');
+
+            updateStatistics({
+                last_sync_duration_ms: Date.now() - started
+            });
 
             writeDiagnostic('HISTORY LOAD FAILURE', {
                 endpoint: '/api/history',
@@ -1568,7 +1680,7 @@ function loadRemoteHistory(showResult) {
             });
 
             notify(
-                'Помилка завантаження історії: ' + error.message,
+                'Помилка синхронізації: ' + error.message,
                 'error',
                 10000
             );
@@ -1603,25 +1715,32 @@ function scheduleHistorySync(delay) {
     if (syncTimer) clearTimeout(syncTimer);
     syncTimer = null;
 
-    if (!initialized || !autoRefreshEnabled()) return;
+    if (!initialized || !autoRefreshEnabled() || !enabled()) return;
 
     syncTimer = setTimeout(function () {
         syncTimer = null;
 
-        if (!initialized || !autoRefreshEnabled()) return;
+        if (!initialized || !autoRefreshEnabled() || !enabled()) return;
         if (!isReadyForSync()) return scheduleHistorySync(60000);
         if (connectionCheckPromise) return scheduleHistorySync(15000);
 
         if (saveRunning || hasQueuedSaves()) {
+            writeDiagnostic('SMART SYNC SKIPPED', {
+                reason: 'pending_local_saves',
+                queue_size: Object.keys(saveQueue).length
+            });
             return scheduleHistorySync(SYNC_INTERVAL);
         }
 
         loadRemoteHistory().then(function (ok) {
-            if (!autoRefreshEnabled()) return;
+            if (!autoRefreshEnabled() || !enabled()) return;
 
-            if (ok || ['preempted', 'deferred', 'aborted'].indexOf(
-                historyLastOutcome
-            ) !== -1) {
+            if (ok || [
+                'preempted',
+                'deferred',
+                'aborted',
+                'skipped_recent_check'
+            ].indexOf(historyLastOutcome) !== -1) {
                 retryCount = 0;
                 return scheduleHistorySync(SYNC_INTERVAL);
             }
@@ -1637,8 +1756,56 @@ function updateAutomaticRefresh() {
     syncTimer = null;
     retryCount = 0;
 
-    if (initialized && autoRefreshEnabled()) {
+    if (initialized && autoRefreshEnabled() && enabled()) {
         scheduleHistorySync(SYNC_INTERVAL);
+    }
+}
+
+function handleEnabledChange() {
+    if (!enabled()) {
+        if (syncTimer) clearTimeout(syncTimer);
+        syncTimer = null;
+
+        if (historyLoading && historyController) {
+            try { historyController.abort(); } catch (e) {}
+        }
+
+        writeDiagnostic('SYNC DISABLED BY USER', {});
+        notify('Синхронізацію вимкнено');
+        return;
+    }
+
+    writeDiagnostic('SYNC ENABLED BY USER', {});
+    updateAutomaticRefresh();
+
+    if (getToken()) {
+        loadRemoteHistory({ premiumNotice: true });
+    }
+}
+
+function handleTokenChange() {
+    authGeneration++;
+    historyRequestGeneration++;
+
+    if (historyLoading && historyController) {
+        try { historyController.abort(); } catch (e) {}
+    }
+
+    connectionCheckPromise = null;
+    lastHistoryCheck = 0;
+    lastSuccessfulHistoryCheck = 0;
+    lastRemoteState = {};
+    remoteHashes = {};
+
+    writeDiagnostic('TOKEN CHANGED', {
+        token_present: !!getToken(),
+        auth_generation: authGeneration
+    });
+
+    if (getToken() && enabled()) {
+        setTimeout(function () {
+            verifyToken(true).catch(function () {});
+        }, 500);
     }
 }
 
@@ -1650,12 +1817,18 @@ function verifyToken(showMessage) {
         return Promise.reject(new Error('Токен не введено'));
     }
 
+    var currentGeneration = authGeneration;
+
     writeDiagnostic('AUTH START', {
         endpoint: '/api/me',
         token_present: true
     });
 
     var promise = request('/api/me', 'GET').then(function (data) {
+        if (currentGeneration !== authGeneration) {
+            throw new Error('Токен змінено під час перевірки');
+        }
+
         writeDiagnostic('AUTH SUCCESS', {
             user_id: data.user_id || null,
             device_name: data.device_name || null,
@@ -1667,7 +1840,10 @@ function verifyToken(showMessage) {
             'success'
         );
 
-        return loadRemoteHistory(true).then(function () {
+        return loadRemoteHistory({
+            manual: true,
+            premiumNotice: true
+        }).then(function () {
             return data;
         });
     }).catch(function (error) {
@@ -1737,6 +1913,72 @@ function checkServer() {
     });
 }
 
+function formatDate(value) {
+    if (!value) return 'Ще не було';
+
+    try {
+        return new Date(value).toLocaleString();
+    } catch (e) {
+        return String(value);
+    }
+}
+
+function showStatistics() {
+    var s = getStatisticsSummary();
+
+    var message =
+        '<div style="text-align:left;line-height:1.65">' +
+        '<b>СТАТИСТИКА СИНХРОНІЗАЦІЇ</b><br><br>' +
+        'Перевірок: <b>' + s.sync_attempts + '</b><br>' +
+        'Успішних: <b>' + s.sync_successes + '</b><br>' +
+        'Помилок: <b>' + s.sync_failures + '</b><br>' +
+        'Відновлено записів: <b>' + s.restored_total + '</b><br>' +
+        'Пропущено: <b>' + s.skipped_total + '</b><br>' +
+        'Помилок відновлення: <b>' + s.restore_errors + '</b><br><br>' +
+        'Збережень: <b>' + s.save_successes + '</b><br>' +
+        'Помилок збереження: <b>' + s.save_failures + '</b><br>' +
+        'Повторних спроб: <b>' + s.retry_attempts + '</b><br><br>' +
+        'Остання перевірка: ' + formatDate(s.last_sync_at) + '<br>' +
+        'Остання успішна: ' + formatDate(s.last_success_at) + '<br>' +
+        'Час останнього запиту: ' +
+            (s.last_api_latency_ms || '—') + ' мс<br>' +
+        'Останнє відновлення: ' +
+            s.last_restored_count + ' / ' + s.last_history_count +
+        '</div>';
+
+    if (Lampa.Noty) {
+        Lampa.Noty.show(message, {
+            style: 'default',
+            time: 15000
+        });
+    }
+}
+
+function resetStatistics() {
+    statistics = {
+        sync_attempts: 0,
+        sync_successes: 0,
+        sync_failures: 0,
+        restored_total: 0,
+        skipped_total: 0,
+        restore_errors: 0,
+        save_successes: 0,
+        save_failures: 0,
+        retry_attempts: 0,
+        last_sync_at: null,
+        last_success_at: null,
+        last_sync_duration_ms: null,
+        last_api_latency_ms: null,
+        last_restored_count: 0,
+        last_history_count: 0,
+        started_at: new Date().toISOString()
+    };
+
+    saveStatistics();
+    writeDiagnostic('STATISTICS RESET', {});
+    notify('Статистику синхронізації скинуто', 'success');
+}
+
 function registerSettings() {
     if (!Lampa.SettingsApi) return;
 
@@ -1753,14 +1995,17 @@ function registerSettings() {
             type: 'trigger',
             default: true,
             label: 'Увімкнути синхронізацію',
-            desc: 'Дозволити збереження та відновлення прогресу перегляду'
+            desc: 'Дозволити збереження та відновлення прогресу перегляду',
+            onChange: function () {
+                setTimeout(handleEnabledChange, 200);
+            }
         },
         {
             name: KEYS.autoRefresh,
             type: 'trigger',
             default: true,
             label: 'Автоматичне оновлення з інших пристроїв',
-            desc: 'Перевіряти новий прогрес кожні 2 хвилини. Можна вимкнути.',
+            desc: 'Перевіряти новий прогрес кожні 2 хвилини',
             onChange: function () {
                 setTimeout(updateAutomaticRefresh, 200);
             }
@@ -1775,16 +2020,14 @@ function registerSettings() {
             label: 'Спільний токен доступу',
             desc: 'Використовуй однаковий токен на всіх своїх пристроях',
             onChange: function () {
-                setTimeout(function () {
-                    verifyToken(true).catch(function () {});
-                }, 500);
+                setTimeout(handleTokenChange, 500);
             }
         },
         {
             name: KEYS.checkConn,
             type: 'button',
             label: 'Перевірити підключення',
-            desc: 'Перевірити токен, отримати історію та виміряти час відповіді API',
+            desc: 'Перевірити токен і синхронізувати історію',
             onChange: function () {
                 setTimeout(checkConnection, 100);
             }
@@ -1793,17 +2036,45 @@ function registerSettings() {
             name: KEYS.checkServer,
             type: 'button',
             label: 'Перевірити сервер',
-            desc: 'Перевірити доступність Worker і бази даних без перевірки токена',
+            desc: 'Перевірити доступність Worker і бази даних',
             onChange: function () {
                 setTimeout(checkServer, 100);
             }
         },
+        { title: 'СТАТИСТИКА', name: 'lampa_sync_section_statistics' },
+        {
+            name: 'lampa_sync_show_statistics',
+            type: 'button',
+            label: 'Статистика синхронізації',
+            desc: 'Переглянути кількість синхронізацій, відновлень і помилок',
+            onChange: function () {
+                setTimeout(showStatistics, 100);
+            }
+        },
+        {
+            name: 'lampa_sync_reset_statistics',
+            type: 'button',
+            label: 'Скинути статистику',
+            desc: 'Обнулити локальні лічильники синхронізації',
+            onChange: function () {
+                setTimeout(resetStatistics, 100);
+            }
+        },
         { title: 'ДІАГНОСТИКА', name: 'lampa_sync_section_diagnostics' },
+        {
+            name: KEYS.diagnosticExport,
+            type: 'button',
+            label: 'Експортувати звіт JSON',
+            desc: 'Створити файл із повною діагностикою та статистикою',
+            onChange: function () {
+                setTimeout(exportDiagnostic, 100);
+            }
+        },
         {
             name: KEYS.diagnosticBtn,
             type: 'button',
             label: 'Скопіювати діагностику',
-            desc: 'Скопіювати час відповіді API, Request ID, помилки та журнал подій',
+            desc: 'Скопіювати повний звіт у буфер обміну',
             onChange: function () {
                 setTimeout(copyDiagnostic, 100);
             }
@@ -1858,6 +2129,7 @@ function init() {
 
     recentErrors = Array.isArray(errors) ? errors.slice(0, 10) : [];
 
+    loadStatistics();
     registerSettings();
 
     Lampa.Timeline.listener.follow('update', saveTimeline);
@@ -1889,10 +2161,14 @@ function init() {
     writeDiagnostic('PLUGIN INITIALIZED', {
         version: VERSION,
         enabled: enabled(),
-        token_present: !!getToken()
+        token_present: !!getToken(),
+        worker_compatibility: '2.0.2'
     });
 
-    if (getToken()) loadRemoteHistory();
+    if (getToken() && enabled()) {
+        loadRemoteHistory({ premiumNotice: true });
+    }
+
     updateAutomaticRefresh();
 
     return true;
